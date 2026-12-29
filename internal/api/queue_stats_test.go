@@ -90,6 +90,93 @@ func TestSidebarFilterCountsReflectStagedCoverAndLyrics(t *testing.T) {
 	}
 }
 
+func TestPaginatedSlimTracksOmitLyricsWhileGetTrackReturnsFull(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(tmp)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	eng := scraper.NewEngine("")
+	jm := jobs.NewManager(st, eng, 2, 15)
+	srv := NewServer(st, eng, jm)
+	srv.SetAuthEnabled(false)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/demo/seed", "application/json", nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("seed demo: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	all, _, _ := st.ListTracks(store.TrackFilter{Limit: 10})
+	if len(all) < 4 {
+		t.Fatalf("expected 4 tracks, got %d", len(all))
+	}
+	// Attach staged lyrics to first track
+	_ = st.UpsertStagedChange(model.StagedChange{
+		TrackID:    all[0].ID,
+		Source:     "网易云音乐",
+		Confidence: 95,
+		Proposed:   model.TagFields{Title: all[0].Title, Lyrics: "[00:01.00]很长的LRC歌词内容"},
+	})
+	_ = st.UpdateTrackStatus(all[0].ID, "staged", "已暂存", "", "", 95)
+
+	// Page 1 (limit=2, offset=0) should strip heavy lyrics text while preserving has_proposed_lyrics=true
+	resp, err = http.Get(ts.URL + "/api/tracks?limit=2&offset=0")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET page 1 failed: %v %v", resp, err)
+	}
+	var page1 struct {
+		Tracks []model.Track `json:"tracks"`
+		Total  int           `json:"total"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&page1)
+	resp.Body.Close()
+	if page1.Total != 4 || len(page1.Tracks) != 2 {
+		t.Fatalf("expected total=4 len=2 on page1, got total=%d len=%d", page1.Total, len(page1.Tracks))
+	}
+	for _, tr := range page1.Tracks {
+		if tr.Lyrics != "" {
+			t.Fatalf("expected slim list to omit track.lyrics, got %q", tr.Lyrics)
+		}
+		if tr.ID == all[0].ID {
+			if tr.Staged == nil || !tr.Staged.HasProposedLyrics || tr.Staged.Proposed.Lyrics != "" {
+				t.Fatalf("expected has_proposed_lyrics=true with empty proposed.lyrics in slim list, got %+v", tr.Staged)
+			}
+		}
+	}
+
+	// Page 2 (limit=2, offset=2) returns remaining 2 tracks cleanly
+	resp, err = http.Get(ts.URL + "/api/tracks?limit=2&offset=2")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET page 2 failed: %v %v", resp, err)
+	}
+	var page2 struct {
+		Tracks []model.Track `json:"tracks"`
+		Total  int           `json:"total"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&page2)
+	resp.Body.Close()
+	if page2.Total != 4 || len(page2.Tracks) != 2 {
+		t.Fatalf("expected total=4 len=2 on page2, got total=%d len=%d", page2.Total, len(page2.Tracks))
+	}
+
+	// Single track detail endpoint MUST still return full lyrics!
+	resp, err = http.Get(ts.URL + "/api/tracks/" + all[0].ID)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /api/tracks/{id} failed: %v %v", resp, err)
+	}
+	var full model.Track
+	_ = json.NewDecoder(resp.Body).Decode(&full)
+	resp.Body.Close()
+	if full.Staged == nil || full.Staged.Proposed.Lyrics != "[00:01.00]很长的LRC歌词内容" {
+		t.Fatalf("expected full lyrics on GET /api/tracks/{id}, got %+v", full.Staged)
+	}
+}
+
 func TestScrapeQueuePushesIntoActiveRunningJob(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(tmp)

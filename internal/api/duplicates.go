@@ -92,7 +92,7 @@ func (s *Server) listAllTracksForDedup() ([]model.Track, error) {
 	const pageSize = 2000
 	var out []model.Track
 	for offset := 0; offset < 20000; offset += pageSize {
-		page, total, err := s.store.ListTracks(store.TrackFilter{Limit: pageSize, Offset: offset})
+		page, total, err := s.store.ListTracks(store.TrackFilter{Limit: pageSize, Offset: offset, Slim: true})
 		if err != nil {
 			return nil, err
 		}

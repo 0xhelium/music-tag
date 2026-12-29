@@ -430,11 +430,22 @@ func (s *Server) handleListTracks(w http.ResponseWriter, r *http.Request) {
 		Query:     q.Get("q"),
 		Limit:     limit,
 		Offset:    offset,
+		Slim:      true,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	// Fast path for infinite-scroll subsequent pages: skip heavy facets/commits recalculation
+	if offset > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tracks": tracks,
+			"total":  total,
+		})
+		return
+	}
+
 	stats, _ := s.store.GetStats()
 	dirs, _ := s.store.ListDirectories()
 	facets, _ := s.store.GetFacets()

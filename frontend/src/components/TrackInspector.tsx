@@ -27,6 +27,7 @@ import { AudioPreviewBar } from './AudioPreviewBar';
 
 interface Props {
   track: Track | null;
+  detailLoading?: boolean;
   playToggleSignal: number;
   commitBusy?: boolean;
   onTrackUpdated: (t: Track) => void;
@@ -49,6 +50,7 @@ const FIELD_META: { key: keyof TagFields; label: string; placeholder?: string }[
 
 export function TrackInspector({
   track,
+  detailLoading = false,
   playToggleSignal,
   commitBusy = false,
   onTrackUpdated,
@@ -133,7 +135,7 @@ export function TrackInspector({
     setAiResult(null);
     setStagedCoverBroken(false);
     setCoverBust((v) => v + 1);
-  }, [track?.id, track?.staged?.updated_at, track?.updated_at]);
+  }, [track?.id, track?.staged?.updated_at, track?.updated_at, track?.lyrics, track?.staged?.proposed.lyrics]);
 
   if (!track) {
     return (
@@ -279,6 +281,10 @@ export function TrackInspector({
   };
 
   const handleSaveStage = async () => {
+    if (detailLoading) {
+      onNotify('正在加载完整曲目详情（含歌词），请稍候再保存', 'info');
+      return;
+    }
     setSavingStage(true);
     try {
       const updated = await api.stageTrack(track.id, {

@@ -70,15 +70,16 @@ type Track struct {
 type FieldAcceptance map[string]bool
 
 type StagedChange struct {
-	TrackID        string          `json:"track_id"`
-	Source         string          `json:"source"`
-	Confidence     int             `json:"confidence"`
-	Proposed       TagFields       `json:"proposed"`
-	AcceptedFields FieldAcceptance `json:"accepted_fields"`
-	CoverTempBlob  string          `json:"cover_temp_blob,omitempty"`
-	TargetFileName string          `json:"target_file_name,omitempty"`
-	TargetRelPath  string          `json:"target_rel_path,omitempty"`
-	UpdatedAt      time.Time       `json:"updated_at"`
+	TrackID           string          `json:"track_id"`
+	Source            string          `json:"source"`
+	Confidence        int             `json:"confidence"`
+	Proposed          TagFields       `json:"proposed"`
+	AcceptedFields    FieldAcceptance `json:"accepted_fields"`
+	CoverTempBlob     string          `json:"cover_temp_blob,omitempty"`
+	TargetFileName    string          `json:"target_file_name,omitempty"`
+	TargetRelPath     string          `json:"target_rel_path,omitempty"`
+	HasProposedLyrics bool            `json:"has_proposed_lyrics,omitempty"`
+	UpdatedAt         time.Time       `json:"updated_at"`
 }
 
 type OrganizePreviewItem struct {

@@ -98,7 +98,8 @@ func (s *Store) GetTrack(id string) (*model.Track, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st, err := s.GetStagedChange(id); err == nil {
+	if st, err := s.GetStagedChange(id); err == nil && st != nil {
+		st.HasProposedLyrics = strings.TrimSpace(st.Proposed.Lyrics) != ""
 		t.Staged = st
 	}
 	if ji, err := s.GetLatestJobItemForTrack(id); err == nil {
@@ -314,6 +315,7 @@ type TrackFilter struct {
 	Query     string
 	Limit     int
 	Offset    int
+	Slim      bool // omit large lyrics & raw_log blobs for fast paginated list responses
 }
 
 func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
@@ -422,7 +424,11 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 		offset = 0
 	}
 
-	query := trackSelectColumns + clause + ` ORDER BY dir_name ASC, CAST(track_number AS INTEGER) ASC, file_name ASC LIMIT ? OFFSET ?`
+	selectCols := trackSelectColumns
+	if f.Slim {
+		selectCols = trackSelectColumnsSlim
+	}
+	query := selectCols + clause + ` ORDER BY dir_name ASC, CAST(track_number AS INTEGER) ASC, file_name ASC LIMIT ? OFFSET ?`
 	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.Query(query, qArgs...)
 	if err != nil {
@@ -449,9 +455,19 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 		jobMap, _ := s.GetLatestJobItemsMap(ids)
 		for i := range tracks {
 			if st, ok := stagedMap[tracks[i].ID]; ok {
+				st.HasProposedLyrics = strings.TrimSpace(st.Proposed.Lyrics) != ""
+				if f.Slim {
+					st.Proposed.Lyrics = ""
+				}
 				tracks[i].Staged = st
 			}
 			if ji, ok := jobMap[tracks[i].ID]; ok {
+				if f.Slim {
+					ji.RawLog = ""
+					for ci := range ji.Candidates {
+						ji.Candidates[ci].Tags.Lyrics = ""
+					}
+				}
 				tracks[i].LatestJob = ji
 			}
 		}
@@ -625,6 +641,18 @@ SELECT
 	format, duration_ms, bitrate, sample_rate, bit_depth,
 	title, artist, album, album_artist, year, track_number, disc_number, genre,
 	has_lyrics, lyrics, has_cover, cover_width, cover_height, cover_bytes, cover_mime,
+	status, stage_text, last_error_code, last_error_msg, confidence, is_inbox,
+	filename_mismatch, mismatch_detail,
+	created_at, updated_at
+FROM tracks`
+
+// trackSelectColumnsSlim skips reading the potentially huge lyrics TEXT column for paginated list queries.
+const trackSelectColumnsSlim = `
+SELECT
+	id, root_id, file_path, file_name, dir_name, file_size, mod_time,
+	format, duration_ms, bitrate, sample_rate, bit_depth,
+	title, artist, album, album_artist, year, track_number, disc_number, genre,
+	has_lyrics, '', has_cover, cover_width, cover_height, cover_bytes, cover_mime,
 	status, stage_text, last_error_code, last_error_msg, confidence, is_inbox,
 	filename_mismatch, mismatch_detail,
 	created_at, updated_at

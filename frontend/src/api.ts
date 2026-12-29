@@ -80,6 +80,7 @@ export const api = {
     artist?: string;
     q?: string;
     limit?: number;
+    offset?: number;
   }) => {
     const sp = new URLSearchParams();
     if (params.view && params.view !== 'all') sp.set('view', params.view);
@@ -89,6 +90,7 @@ export const api = {
     if (params.artist) sp.set('artist', params.artist);
     if (params.q) sp.set('q', params.q);
     if (params.limit) sp.set('limit', String(params.limit));
+    if (params.offset && params.offset > 0) sp.set('offset', String(params.offset));
     return request<TracksResponse>(`/api/tracks?${sp.toString()}`);
   },
   getTrack: (id: string) => request<Track>(`/api/tracks/${encodeURIComponent(id)}`),

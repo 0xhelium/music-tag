@@ -30,6 +30,7 @@ export interface StagedChange {
   cover_temp_blob?: string;
   target_file_name?: string;
   target_rel_path?: string;
+  has_proposed_lyrics?: boolean;
   updated_at: string;
 }
 
