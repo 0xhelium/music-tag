@@ -1885,3 +1885,214 @@ export function ScrapeConfirmModal({
     </dialog>
   );
 }
+
+export function DeleteTracksModal({
+  tracks,
+  onClose,
+  onDeleted,
+  onNotify,
+}: {
+  tracks: Track[] | null;
+  onClose: () => void;
+  onDeleted: (deletedIds: string[]) => void;
+  onNotify: (m: string, lvl?: 'info' | 'success' | 'error') => void;
+}) {
+  const open = Boolean(tracks && tracks.length > 0);
+  const ref = useModalDialog(open, onClose);
+  const [deleteFile, setDeleteFile] = useState(true);
+  const [deleteSidecar, setDeleteSidecar] = useState(true);
+  const [cleanupEmptyDirs, setCleanupEmptyDirs] = useState(true);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setDeleteFile(true);
+      setDeleteSidecar(true);
+      setCleanupEmptyDirs(true);
+      setDeleting(false);
+    }
+  }, [open]);
+
+  const list = tracks || [];
+  const totalBytes = list.reduce((sum, t) => sum + (t.file_size || 0), 0);
+
+  const handleConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (list.length === 0) return;
+    setDeleting(true);
+    try {
+      const ids = list.map((t) => t.id);
+      const res = await api.deleteTracks({
+        track_ids: ids,
+        delete_file: deleteFile,
+        delete_sidecar_lrc: deleteSidecar,
+        cleanup_empty_dirs: cleanupEmptyDirs,
+      });
+      if (res.failures && res.failures.length > 0) {
+        onNotify(
+          `已删除 ${res.deleted_count} 首，另有 ${res.failures.length} 首失败：${res.failures[0].file} (${res.failures[0].error})`,
+          'error'
+        );
+      } else if (deleteFile) {
+        onNotify(
+          `✓ 已彻底删除 ${res.deleted_files} 个音频文件${res.removed_dirs > 0 ? `并清理 ${res.removed_dirs} 个空目录` : ''}`,
+          'success'
+        );
+      } else {
+        onNotify(`已从曲库索引移除 ${res.deleted_count} 首曲目（磁盘原文件已保留）`, 'info');
+      }
+      const failedSet = new Set((res.failures || []).map((f) => f.track_id));
+      onDeleted(ids.filter((id) => !failedSet.has(id)));
+      onClose();
+    } catch (err: any) {
+      onNotify(err.message || '删除曲目失败', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="delete-tracks-title"
+      className="m-auto w-full max-w-[calc(100vw-1.5rem)] sm:max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 text-zinc-100 p-0 shadow-2xl"
+    >
+      <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Trash2 className="w-4 h-4 text-rose-400" />
+          <h1 id="delete-tracks-title" className="text-sm font-semibold">
+            确认删除 ({list.length} 首曲目)
+          </h1>
+        </div>
+        <form method="dialog">
+          <button type="submit" aria-label="关闭" className="p-1 rounded-lg text-zinc-400 hover:bg-zinc-800 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </form>
+      </div>
+
+      <form onSubmit={handleConfirm} className="p-5 space-y-4 text-xs">
+        {/* Delete Mode Selection */}
+        <div className="space-y-2">
+          <label
+            className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+              deleteFile
+                ? 'border-rose-500/60 bg-rose-500/10'
+                : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700'
+            }`}
+          >
+            <input
+              type="radio"
+              name="delete-mode"
+              checked={deleteFile}
+              onChange={() => setDeleteFile(true)}
+              className="mt-0.5 accent-rose-500"
+            />
+            <div className="space-y-1">
+              <div className="font-medium text-rose-200">彻底删除磁盘文件（不可撤销）</div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                将永久删除 NAS/磁盘上的音频文件并同步移除索引，无法通过「提交历史」恢复。
+              </p>
+            </div>
+          </label>
+
+          <label
+            className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+              !deleteFile
+                ? 'border-indigo-500/60 bg-indigo-500/10'
+                : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700'
+            }`}
+          >
+            <input
+              type="radio"
+              name="delete-mode"
+              checked={!deleteFile}
+              onChange={() => setDeleteFile(false)}
+              className="mt-0.5 accent-indigo-500"
+            />
+            <div className="space-y-1">
+              <div className="font-medium text-zinc-200">仅从曲库索引移除（保留磁盘原文件）</div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                不会改动磁盘上的任何文件；下次重新扫描该目录时会再次入库。
+              </p>
+            </div>
+          </label>
+        </div>
+
+        {deleteFile && (
+          <div className="flex flex-wrap gap-4 px-1 text-[11px] text-zinc-300">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={deleteSidecar}
+                onChange={(e) => setDeleteSidecar(e.target.checked)}
+                className="accent-rose-500"
+              />
+              <span>同时删除同名 .lrc 外置歌词</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cleanupEmptyDirs}
+                onChange={(e) => setCleanupEmptyDirs(e.target.checked)}
+                className="accent-rose-500"
+              />
+              <span>自动清理删空的上级目录</span>
+            </label>
+          </div>
+        )}
+
+        {/* File Preview List */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+            <span>将处理以下曲目：</span>
+            {totalBytes > 0 && (
+              <span className="tabular-nums">共 {(totalBytes / (1024 * 1024)).toFixed(1)} MB</span>
+            )}
+          </div>
+          <div className="max-h-44 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/70 divide-y divide-zinc-800/60">
+            {list.slice(0, 50).map((t) => (
+              <div key={t.id} className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                <div className="min-w-0">
+                  <div className="text-zinc-200 truncate">{t.file_name}</div>
+                  <div className="text-[10px] text-zinc-500 truncate">{t.dir_name}</div>
+                </div>
+                <span className="text-[10px] text-zinc-500 tabular-nums shrink-0">
+                  {t.format || 'AUDIO'}
+                </span>
+              </div>
+            ))}
+            {list.length > 50 && (
+              <div className="px-3 py-2 text-center text-[11px] text-zinc-500">
+                ... 另有 {list.length - 50} 首曲目
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-800">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 rounded-lg border border-zinc-700 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            disabled={deleting || list.length === 0}
+            className={`px-4 py-1.5 rounded-lg text-white font-medium disabled:opacity-40 cursor-pointer ${
+              deleteFile ? 'bg-rose-600 hover:bg-rose-500' : 'bg-indigo-600 hover:bg-indigo-500'
+            }`}
+          >
+            {deleting
+              ? '删除中...'
+              : deleteFile
+                ? `确认彻底删除 (${list.length} 首)`
+                : `确认移出索引 (${list.length} 首)`}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

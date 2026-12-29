@@ -50,6 +50,32 @@ export interface OrganizePreviewResult {
   conflict_count: number;
 }
 
+export interface DuplicateGroup {
+  id: string;
+  match_type: 'exact' | 'metadata' | 'filename';
+  match_label: string;
+  title: string;
+  recommended_keep_id: string;
+  keep_reason: string;
+  reclaimable_bytes: number;
+  tracks: Track[];
+}
+
+export interface DuplicateSummary {
+  group_count: number;
+  total_tracks: number;
+  redundant_count: number;
+  reclaimable_bytes: number;
+  exact_groups: number;
+  metadata_groups: number;
+  filename_groups: number;
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  summary: DuplicateSummary;
+}
+
 export interface SourceTrace {
   source: string;
   ok: boolean;

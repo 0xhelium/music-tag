@@ -138,6 +138,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/tracks/batch-unstage", s.handleBatchUnstage)
 	s.mux.HandleFunc("POST /api/tracks/{id}/fetch-url", s.handleFetchURL)
 	s.mux.HandleFunc("POST /api/tracks/batch-stage", s.handleBatchStage)
+	s.mux.HandleFunc("POST /api/tracks/delete", s.handleDeleteTracks)
+	s.mux.HandleFunc("GET /api/duplicates", s.handleDetectDuplicates)
 	s.mux.HandleFunc("POST /api/organize/preview", s.handleOrganizePreview)
 	s.mux.HandleFunc("POST /api/organize/stage", s.handleOrganizeStage)
 

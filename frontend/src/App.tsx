@@ -7,6 +7,7 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  CopyCheck,
   Disc3,
   Edit3,
   FolderOpen,
@@ -25,6 +26,7 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  Trash2,
   Upload,
   User,
   X,
@@ -34,8 +36,9 @@ import { api, formatDuration } from './api';
 import { ArtistHeaderCard } from './components/ArtistHeaderCard';
 import { AuthGate } from './components/AuthGate';
 import { BrowseSidebar } from './components/BrowseSidebar';
+import { DuplicatesModal } from './components/DuplicatesModal';
 import { LiveTaskBar } from './components/LiveTaskBar';
-import { AccountModal, BatchEditModal, LibraryModal, LogViewerModal, ScrapeConfirmModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
+import { AccountModal, BatchEditModal, DeleteTracksModal, LibraryModal, LogViewerModal, ScrapeConfirmModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
 import { OrganizeModal } from './components/OrganizeModal';
 import { TrackInspector } from './components/TrackInspector';
 import { useTheme } from './theme';
@@ -96,6 +99,8 @@ export function App() {
   const [showScrapeConfirm, setShowScrapeConfirm] = useState(false);
   const [showBatchEdit, setShowBatchEdit] = useState(false);
   const [showOrganize, setShowOrganize] = useState(false);
+  const [showDuplicates, setShowDuplicates] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<Track[] | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showUndo, setShowUndo] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
@@ -606,6 +611,16 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => setDeleteTargets(selectedTracks)}
+              disabled={selectedIds.size === 0 || isCommitBusy}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-35 text-rose-300 transition cursor-pointer"
+              title="批量删除选中曲目（支持彻底删除磁盘文件或仅移除索引）"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> 删除 ({selectedIds.size})
+            </button>
+
+            <button
+              type="button"
               onClick={() => handleCommit()}
               disabled={stats.staged === 0 || isCommitBusy}
               className="inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 text-white transition cursor-pointer"
@@ -632,6 +647,15 @@ export function App() {
             )}
 
             <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+
+            <button
+              type="button"
+              onClick={() => setShowDuplicates(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-zinc-800 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
+              title="检测曲库重复文件（内容哈希 / 同歌不同音质 / 相似文件名）并支持批量清理"
+            >
+              <CopyCheck className="w-3.5 h-3.5 text-amber-400" /> 查重
+            </button>
 
             <button
               type="button"
@@ -744,6 +768,14 @@ export function App() {
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-zinc-700 bg-zinc-800 text-zinc-200 shrink-0 cursor-pointer"
             >
               <Edit3 className="w-3 h-3" /> 批量编辑
+            </button>
+            <button
+              type="button"
+              disabled={isCommitBusy}
+              onClick={() => setDeleteTargets(selectedTracks)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-rose-500/40 bg-rose-500/15 text-rose-300 shrink-0 cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" /> 删除 ({selectedIds.size})
             </button>
             {selectedStagedIds.length > 0 && (
               <button
@@ -1249,6 +1281,7 @@ export function App() {
               }}
               onScrapeSingle={(id, sources) => handleStartScrape([id], sources)}
               onCommitSingle={(id) => handleCommit([id])}
+              onDeleteSingle={(tr) => setDeleteTargets([tr])}
               onNotify={notify}
             />
           </div>
@@ -1287,6 +1320,33 @@ export function App() {
         onClose={() => setShowOrganize(false)}
         selectedTracks={selectedTracks}
         onStaged={fetchTracks}
+        onNotify={notify}
+      />
+      <DuplicatesModal
+        open={showDuplicates}
+        commitBusy={isCommitBusy}
+        onClose={() => setShowDuplicates(false)}
+        onDeleted={(deletedIds) => {
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of deletedIds) next.delete(id);
+            return next;
+          });
+          fetchTracks();
+        }}
+        onNotify={notify}
+      />
+      <DeleteTracksModal
+        tracks={deleteTargets}
+        onClose={() => setDeleteTargets(null)}
+        onDeleted={(deletedIds) => {
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of deletedIds) next.delete(id);
+            return next;
+          });
+          fetchTracks();
+        }}
         onNotify={notify}
       />
       <UndoHistoryModal
@@ -1380,6 +1440,17 @@ export function App() {
           >
             <Edit3 className="w-3.5 h-3.5" /> 批量编辑
           </button>
+          <button
+            type="button"
+            disabled={selectedIds.size === 0 || isCommitBusy}
+            onClick={() => {
+              setShowMobileActions(false);
+              setDeleteTargets(selectedTracks);
+            }}
+            className="col-span-2 flex items-center justify-center gap-2 p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/15 disabled:opacity-40 text-rose-300 font-medium cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> 批量删除选中 ({selectedIds.size})
+          </button>
           {stats.staged > 0 && (
             <button
               type="button"
@@ -1393,6 +1464,16 @@ export function App() {
               {selectedStagedIds.length > 0 ? `取消选中暂存 (${selectedStagedIds.length})` : `清空全部暂存 (${stats.staged})`}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowDuplicates(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <CopyCheck className="w-3.5 h-3.5 text-amber-400" /> 重复检测
+          </button>
           <button
             type="button"
             onClick={() => {

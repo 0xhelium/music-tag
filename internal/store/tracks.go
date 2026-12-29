@@ -256,6 +256,21 @@ WHERE id = ?`,
 	return tx.Commit()
 }
 
+func (s *Store) DeleteTrack(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM tracks_fts WHERE track_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM tracks WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) PruneMissingTracksForRoot(rootID string, seenPaths map[string]struct{}) (int, error) {
 	rows, err := s.db.Query(`SELECT id, file_path FROM tracks WHERE root_id = ?`, rootID)
 	if err != nil {

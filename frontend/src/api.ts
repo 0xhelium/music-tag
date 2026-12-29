@@ -6,6 +6,7 @@ import type {
   AuthUser,
   BatchJob,
   CommitBatch,
+  DuplicatesResponse,
   FieldAcceptance,
   LibraryRoot,
   OrganizePreviewResult,
@@ -128,6 +129,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  deleteTracks: (payload: {
+    track_ids: string[];
+    delete_file: boolean;
+    delete_sidecar_lrc: boolean;
+    cleanup_empty_dirs: boolean;
+  }) =>
+    request<{
+      deleted_count: number;
+      deleted_files: number;
+      removed_dirs: number;
+      failures: { track_id: string; file: string; error: string }[];
+    }>('/api/tracks/delete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  detectDuplicates: (ignoreDuration = false) =>
+    request<DuplicatesResponse>(`/api/duplicates${ignoreDuration ? '?ignore_duration=1' : ''}`),
   organizePreview: (payload: {
     track_ids: string[];
     template: string;

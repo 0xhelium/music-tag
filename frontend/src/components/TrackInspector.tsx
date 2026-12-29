@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Trash2,
   Undo2,
   X,
   XCircle,
@@ -31,6 +32,7 @@ interface Props {
   onTrackUpdated: (t: Track) => void;
   onScrapeSingle: (trackId: string, sources?: string[]) => void;
   onCommitSingle: (trackId: string) => void;
+  onDeleteSingle: (track: Track) => void;
   onNotify: (msg: string, level?: 'info' | 'error' | 'success') => void;
 }
 
@@ -52,6 +54,7 @@ export function TrackInspector({
   onTrackUpdated,
   onScrapeSingle,
   onCommitSingle,
+  onDeleteSingle,
   onNotify,
 }: Props) {
   const [draft, setDraft] = useState<TagFields>({
@@ -388,6 +391,16 @@ export function TrackInspector({
                 </button>
               </>
             )}
+            <button
+              type="button"
+              disabled={commitBusy}
+              onClick={() => onDeleteSingle(track)}
+              className="p-1.5 rounded-lg border border-zinc-800 hover:border-rose-500/40 hover:bg-rose-500/15 text-zinc-400 hover:text-rose-300 disabled:opacity-40 transition cursor-pointer"
+              title="删除此曲目"
+              aria-label="删除此曲目"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 
