@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { api, formatDuration } from './api';
 import { ArtistHeaderCard } from './components/ArtistHeaderCard';
+import { ArtistMergeModal } from './components/ArtistMergeModal';
 import { AuthGate } from './components/AuthGate';
 import { BrowseSidebar } from './components/BrowseSidebar';
 import { DuplicatesModal } from './components/DuplicatesModal';
@@ -104,6 +105,7 @@ export function App() {
   const [showBatchEdit, setShowBatchEdit] = useState(false);
   const [showOrganize, setShowOrganize] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
+  const [showArtistMerge, setShowArtistMerge] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<Track[] | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showUndo, setShowUndo] = useState(false);
@@ -1056,6 +1058,7 @@ export function App() {
               notify(err.message || '启动批量补头像失败', 'error');
             }
           }}
+          onOpenArtistMerge={() => setShowArtistMerge(true)}
         />
 
         {/* Center Column: Filter Tabs + Virtualized Track Table */}
@@ -1489,6 +1492,14 @@ export function App() {
         }}
         onNotify={notify}
       />
+      <ArtistMergeModal
+        open={showArtistMerge}
+        commitBusy={isCommitBusy}
+        onClose={() => setShowArtistMerge(false)}
+        onOpenSettings={() => setShowSettings(true)}
+        onStaged={fetchTracks}
+        onNotify={notify}
+      />
       <DeleteTracksModal
         tracks={deleteTargets}
         onClose={() => setDeleteTargets(null)}
@@ -1626,6 +1637,16 @@ export function App() {
             className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
           >
             <CopyCheck className="w-3.5 h-3.5 text-amber-400" /> 重复检测
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowArtistMerge(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <Bot className="w-3.5 h-3.5 text-indigo-400" /> AI 合并歌手
           </button>
           <button
             type="button"

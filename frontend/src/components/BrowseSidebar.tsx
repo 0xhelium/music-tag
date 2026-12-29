@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -119,6 +120,7 @@ interface Props {
   onSelectAlbum: (album: string) => void;
   onSelectArtist: (artist: string) => void;
   onBatchScrapeArtists?: () => void;
+  onOpenArtistMerge?: () => void;
   mobileVisible?: boolean;
 }
 
@@ -136,6 +138,7 @@ export function BrowseSidebar({
   onSelectAlbum,
   onSelectArtist,
   onBatchScrapeArtists,
+  onOpenArtistMerge,
   mobileVisible = false,
 }: Props) {
   const [filterText, setFilterText] = useState('');
@@ -471,6 +474,16 @@ export function BrowseSidebar({
             <div className="px-2 pb-1 flex items-center justify-between gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
               <span>歌手 ({filteredArtists.length})</span>
               <div className="flex items-center gap-1 normal-case font-normal">
+                {onOpenArtistMerge && (
+                  <button
+                    type="button"
+                    onClick={onOpenArtistMerge}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 cursor-pointer"
+                    title="AI 与规则智能检测同人不同名歌手（如 邓紫棋 / G.E.M.邓紫棋），一键批量规范合并"
+                  >
+                    <Bot className="w-2.5 h-2.5" /> AI去重
+                  </button>
+                )}
                 {onBatchScrapeArtists && filteredArtists.some((a) => a.artist && !a.has_avatar) && (
                   <button
                     type="button"

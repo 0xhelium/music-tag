@@ -277,6 +277,31 @@ export interface ArtistProfile {
   updated_at: string;
 }
 
+export interface ArtistAliasEntry {
+  name: string;
+  track_count: number;
+}
+
+export interface ArtistMergeSuggestion {
+  id: string;
+  canonical: string;
+  aliases: ArtistAliasEntry[];
+  total_tracks: number;
+  change_tracks: number;
+  reason: string;
+  source: string;
+  confidence: number;
+}
+
+export interface ArtistDetectResponse {
+  total_artists: number;
+  ai_configured: boolean;
+  ai_used: boolean;
+  ai_model?: string;
+  ai_error?: string;
+  groups: ArtistMergeSuggestion[];
+}
+
 export interface AIAnalysis {
   verdict: 'filename_wrong' | 'tags_wrong' | 'both_dirty' | 'consistent';
   reason: string;

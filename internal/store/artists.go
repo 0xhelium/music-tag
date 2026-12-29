@@ -136,3 +136,76 @@ LIMIT ?`, limit)
 	}
 	return out, rows.Err()
 }
+
+type ArtistNameStat struct {
+	Name       string `json:"name"`
+	TrackCount int    `json:"track_count"`
+}
+
+// ListAllArtistNamesWithCounts returns every distinct non-empty artist / album_artist name
+// along with the number of distinct tracks referencing it.
+func (s *Store) ListAllArtistNamesWithCounts() ([]ArtistNameStat, error) {
+	rows, err := s.db.Query(`
+SELECT name, COUNT(DISTINCT track_id) AS cnt FROM (
+	SELECT id AS track_id, TRIM(artist) AS name FROM tracks WHERE TRIM(artist) != ''
+	UNION ALL
+	SELECT id AS track_id, TRIM(album_artist) AS name FROM tracks WHERE TRIM(album_artist) != ''
+)
+GROUP BY name
+ORDER BY cnt DESC, name COLLATE NOCASE ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ArtistNameStat, 0)
+	for rows.Next() {
+		var it ArtistNameStat
+		if err := rows.Scan(&it.Name, &it.TrackCount); err == nil && it.Name != "" {
+			out = append(out, it)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListTracksMatchingArtists loads tracks whose artist (or album_artist when includeAlbumArtist is true)
+// matches any of the exact names in the slice, including their existing StagedChange if any.
+func (s *Store) ListTracksMatchingArtists(names []string, includeAlbumArtist bool) ([]model.Track, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	ph := makeInPlaceholders(len(names))
+	args := stringsToAny(names)
+	cond := `TRIM(artist) IN (` + ph + `)`
+	if includeAlbumArtist {
+		cond = `(TRIM(artist) IN (` + ph + `) OR TRIM(album_artist) IN (` + ph + `))`
+		args = append(args, stringsToAny(names)...)
+	}
+	rows, err := s.db.Query(trackSelectColumns+` WHERE `+cond, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tracks := make([]model.Track, 0)
+	ids := make([]string, 0)
+	for rows.Next() {
+		t, err := scanTrackRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, *t)
+		ids = append(ids, t.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) > 0 {
+		stagedMap, _ := s.GetStagedChangesMap(ids)
+		for i := range tracks {
+			if st, ok := stagedMap[tracks[i].ID]; ok {
+				tracks[i].Staged = st
+			}
+		}
+	}
+	return tracks, nil
+}

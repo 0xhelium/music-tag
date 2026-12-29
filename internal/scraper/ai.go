@@ -226,3 +226,168 @@ func extractJSONObject(s string) string {
 	}
 	return s
 }
+
+type ArtistAliasInput struct {
+	Name       string `json:"name"`
+	TrackCount int    `json:"track_count"`
+}
+
+type AIArtistAliasGroup struct {
+	Canonical  string   `json:"canonical"`
+	Aliases    []string `json:"aliases"`
+	Reason     string   `json:"reason"`
+	Confidence int      `json:"confidence"`
+}
+
+// DetectArtistAliasesWithAI asks the configured OpenAI-compatible LLM to group different spellings,
+// stage names, Chinese/English names, and Traditional/Simplified variants belonging to the same artist.
+func DetectArtistAliasesWithAI(
+	ctx context.Context,
+	artists []ArtistAliasInput,
+	cfg model.AppSettings,
+	client *http.Client,
+) ([]AIArtistAliasGroup, error) {
+	if !IsAIConfigured(cfg) {
+		return nil, fmt.Errorf("尚未在设置中配置 AI API")
+	}
+	if len(artists) < 2 {
+		return nil, nil
+	}
+
+	// Send up to 300 artist names per batch to stay well inside context limits
+	const maxPerBatch = 300
+	if len(artists) > maxPerBatch {
+		artists = artists[:maxPerBatch]
+	}
+
+	validSet := make(map[string]bool, len(artists))
+	for _, a := range artists {
+		validSet[a.Name] = true
+	}
+
+	inputJSON, _ := json.Marshal(artists)
+	systemPrompt := `你是华语及国际音乐曲库整理专家。给你一份曲库中的所有歌手名列表（含各自曲目数），请找出指向**同一位歌手或同一支乐队**的不同写法并分组归并。
+
+常见需要合并的情况：
+1. 中英文艺名/全称/简称混用：如 "邓紫棋"、"G.E.M.邓紫棋"、"G.E.M. 邓紫棋"、"G.E.M." → 统一为 "邓紫棋"；"周杰伦"、"Jay Chou"、"周杰伦 (Jay Chou)" → 统一为 "周杰伦"；"陈奕迅"、"Eason Chan" → 统一为 "陈奕迅"；"林俊杰"、"JJ Lin" → 统一为 "林俊杰"；"五月天"、"Mayday" → 统一为 "五月天"；"孙燕姿"、"Stefanie Sun" → 统一为 "孙燕姿"；"毛不易"、"Mao Buyi" → 统一为 "毛不易"；"泰勒·斯威夫特"、"Taylor Swift" → 统一为 "Taylor Swift"（欧美歌手优先保留国际通用英文原名）。
+2. 简繁体/大小写/空格/标点差异：如 "周杰倫" / "周杰伦"、"BEYOND" / "Beyond"、"G.E.M. 邓紫棋" / "G.E.M.邓紫棋"。
+3. 同一对合唱歌手仅分隔符不同：如 "周杰伦、费玉清" 和 "周杰伦 / 费玉清" → 统一为 "周杰伦 / 费玉清"。
+
+严格禁止的错误合并：
+1. 【绝对禁止】把合唱/合作条目（如 "周杰伦 / 费玉清"、"林俊杰 & 蔡卓妍"、"陈奕迅 feat. 王菲"）合并进单个独唱歌手（如 "周杰伦"）！
+2. 【绝对禁止】把不同歌手合并在一起；把握度低于 80% 的不要输出。
+3. 【强制简体中文】华语歌手的 canonical 规范名严禁使用繁体中文，必须使用中国大陆标准简体中文（如 "邓紫棋"、"周杰伦"、"陈奕迅"）。
+4. aliases 数组中必须包含该组所有出现在输入列表中的原始写法（包括与 canonical 相同的那一条，且字符串必须与输入完全逐字一致，严禁编造输入中不存在的名字），每组至少 2 条不同写法。
+
+请严格只输出一个 JSON 对象，不要包含 Markdown 代码块或任何额外解释：
+{
+  "groups": [
+    {
+      "canonical": "邓紫棋",
+      "aliases": ["邓紫棋", "G.E.M.邓紫棋", "G.E.M."],
+      "reason": "同一位华语歌手，G.E.M. 为其英文艺名",
+      "confidence": 98
+    }
+  ]
+}`
+
+	payload := map[string]any{
+		"model": cfg.AIModel,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": "曲库歌手列表如下：\n" + string(inputJSON)},
+		},
+		"temperature": 0.1,
+	}
+	raw, _ := json.Marshal(payload)
+	endpoint := buildChatEndpoint(cfg.AIBaseURL)
+	pol := RetryPolicy{
+		MaxRetries:  minInt(maxInt(cfg.ScrapeMaxRetries, 1), 3),
+		BaseBackoff: 2 * time.Second,
+		MaxBackoff:  12 * time.Second,
+	}
+	httpRes, err := DoWithRetry(ctx, client, nil, "AI 歌手去重 ("+cfg.AIModel+")", pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if strings.TrimSpace(cfg.AIAPIKey) != "" {
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.AIAPIKey))
+		}
+		return req, nil
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if httpRes.StatusCode >= 400 {
+		return nil, fmt.Errorf("AI 接口返回 HTTP %d: %.200s", httpRes.StatusCode, string(httpRes.Body))
+	}
+
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(httpRes.Body, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		return nil, fmt.Errorf("解析 AI 响应失败")
+	}
+
+	content := extractJSONObject(chatResp.Choices[0].Message.Content)
+	var parsed struct {
+		Groups []AIArtistAliasGroup `json:"groups"`
+	}
+	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
+		return nil, fmt.Errorf("AI 返回的歌手分组不是合法 JSON")
+	}
+
+	// Strictly validate aliases against input set & sanitize canonical name
+	out := make([]AIArtistAliasGroup, 0, len(parsed.Groups))
+	for _, g := range parsed.Groups {
+		canon := strings.TrimSpace(ToSimplified(g.Canonical))
+		if canon == "" {
+			continue
+		}
+		seen := make(map[string]bool)
+		var cleanAliases []string
+		for _, a := range g.Aliases {
+			a = strings.TrimSpace(a)
+			if a == "" || !validSet[a] || seen[a] {
+				continue
+			}
+			seen[a] = true
+			cleanAliases = append(cleanAliases, a)
+		}
+		// Require at least 2 distinct entries (or 1 entry different from canonical)
+		hasDifferent := false
+		for _, a := range cleanAliases {
+			if a != canon {
+				hasDifferent = true
+				break
+			}
+		}
+		if len(cleanAliases) == 0 || !hasDifferent {
+			continue
+		}
+		if g.Confidence <= 0 {
+			g.Confidence = 90
+		}
+		out = append(out, AIArtistAliasGroup{
+			Canonical:  canon,
+			Aliases:    cleanAliases,
+			Reason:     strings.TrimSpace(ToSimplified(g.Reason)),
+			Confidence: g.Confidence,
+		})
+	}
+	return out, nil
+}
+
+func (e *Engine) DetectArtistAliasesAI(ctx context.Context, artists []ArtistAliasInput, cfg model.AppSettings) ([]AIArtistAliasGroup, error) {
+	e.ApplySettings(cfg)
+	e.mu.RLock()
+	client := e.httpClient
+	e.mu.RUnlock()
+	return DetectArtistAliasesWithAI(ctx, artists, cfg, client)
+}

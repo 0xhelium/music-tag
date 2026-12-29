@@ -1,6 +1,7 @@
 import type {
   AIAnalysis,
   AppSettings,
+  ArtistDetectResponse,
   ArtistProfile,
   AuthStatus,
   AuthUser,
@@ -266,6 +267,18 @@ export const api = {
     ),
   batchScrapeArtists: () =>
     request<{ queued: number; message: string }>('/api/artists/batch-scrape', { method: 'POST' }),
+  aiDetectArtists: (useAI = true) =>
+    request<ArtistDetectResponse>('/api/artists/ai-detect', {
+      method: 'POST',
+      body: JSON.stringify({ use_ai: useAI }),
+    }),
+  mergeStageArtists: (
+    merges: { canonical: string; aliases: string[]; update_album_artist: boolean }[]
+  ) =>
+    request<{ groups_applied: number; staged_count: number }>('/api/artists/merge-stage', {
+      method: 'POST',
+      body: JSON.stringify({ merges }),
+    }),
 
   coverProxyUrl: (rawUrl: string) => `/api/cover-proxy?url=${encodeURIComponent(rawUrl)}`,
 

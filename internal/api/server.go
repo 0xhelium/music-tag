@@ -172,6 +172,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/artist/avatar", s.handleUploadArtistAvatar)
 	s.mux.HandleFunc("POST /api/artist/export", s.handleExportArtistAvatar)
 	s.mux.HandleFunc("POST /api/artists/batch-scrape", s.handleBatchScrapeArtists)
+	s.mux.HandleFunc("POST /api/artists/ai-detect", s.handleAIDetectArtists)
+	s.mux.HandleFunc("POST /api/artists/merge-stage", s.handleMergeStageArtists)
 	s.mux.HandleFunc("POST /api/demo/seed", s.handleSeedDemo)
 
 	// Embedded WebUI static SPA
