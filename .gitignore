@@ -1,0 +1,9 @@
+.tagflow-data/
+data/
+bin/
+*.exe
+frontend/node_modules/
+frontend/.vite/
+*.tsbuildinfo
+internal/webui/dist/*
+!internal/webui/dist/index.html

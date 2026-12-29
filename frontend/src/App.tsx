@@ -1,0 +1,1409 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Disc3,
+  Edit3,
+  FolderOpen,
+  FolderSync,
+  FolderTree,
+  History,
+  ListMusic,
+  Loader2,
+  Menu,
+  Moon,
+  Play,
+  RefreshCw,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Terminal,
+  Upload,
+  User,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { api, formatDuration } from './api';
+import { ArtistHeaderCard } from './components/ArtistHeaderCard';
+import { AuthGate } from './components/AuthGate';
+import { BrowseSidebar } from './components/BrowseSidebar';
+import { LiveTaskBar } from './components/LiveTaskBar';
+import { AccountModal, BatchEditModal, LibraryModal, LogViewerModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
+import { OrganizeModal } from './components/OrganizeModal';
+import { TrackInspector } from './components/TrackInspector';
+import { useTheme } from './theme';
+import type {
+  AuthStatus,
+  BatchJob,
+  BrowseDimension,
+  CommitBatch,
+  CommitState,
+  JobItem,
+  LibraryFacets,
+  LibraryStats,
+  LogLine,
+  SmartView,
+  Track,
+} from './types';
+
+const EMPTY_FACETS: LibraryFacets = { dirs: [], albums: [], artists: [] };
+
+const EMPTY_STATS: LibraryStats = {
+  total: 0,
+  inbox: 0,
+  staged: 0,
+  review: 0,
+  failed: 0,
+  mismatch: 0,
+  missing_cover: 0,
+  missing_lyrics: 0,
+  low_res_cover: 0,
+};
+
+export function App() {
+  const theme = useTheme();
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [stats, setStats] = useState<LibraryStats>(EMPTY_STATS);
+  const [facets, setFacets] = useState<LibraryFacets>(EMPTY_FACETS);
+  const [activeJob, setActiveJob] = useState<BatchJob | null>(null);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
+  const [commitBatches, setCommitBatches] = useState<CommitBatch[]>([]);
+
+  const [dimension, setDimension] = useState<BrowseDimension>('views');
+  const [view, setView] = useState<SmartView>('all');
+  const [activeDirPrefix, setActiveDirPrefix] = useState('');
+  const [activeAlbum, setActiveAlbum] = useState('');
+  const [activeArtist, setActiveArtist] = useState('');
+  const [searchText, setSearchText] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
+  const [currentStageHint, setCurrentStageHint] = useState('');
+  const [logs, setLogs] = useState<LogLine[]>([]);
+  const [toast, setToast] = useState<{ msg: string; level: 'info' | 'success' | 'error' } | null>(null);
+
+  const [showLibrary, setShowLibrary] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
+  const [showBatchEdit, setShowBatchEdit] = useState(false);
+  const [showOrganize, setShowOrganize] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showUndo, setShowUndo] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [showAccount, setShowAccount] = useState(false);
+  const [showMobileActions, setShowMobileActions] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'browse' | 'list' | 'detail'>('list');
+
+  const [loading, setLoading] = useState(true);
+  const [committing, setCommitting] = useState(false);
+  const [commitState, setCommitState] = useState<CommitState | null>(null);
+  const [playToggleSignal, setPlayToggleSignal] = useState(0);
+
+  const isCommitBusy = committing || Boolean(commitState?.running);
+
+  const listParentRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const toastRef = useRef<HTMLDivElement | null>(null);
+  const mobileMenuRef = useRef<HTMLDialogElement | null>(null);
+
+  useEffect(() => {
+    const dlg = mobileMenuRef.current;
+    if (!dlg) return;
+    if (showMobileActions && !dlg.open) dlg.showModal();
+    else if (!showMobileActions && dlg.open) dlg.close();
+  }, [showMobileActions]);
+
+  const notify = useCallback((msg: string, level: 'info' | 'success' | 'error' = 'info') => {
+    setToast({ msg, level });
+  }, []);
+
+  useEffect(() => {
+    const el = toastRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!toast) {
+      if (el?.hidePopover) {
+        try {
+          el.hidePopover();
+        } catch {
+          // ignore if not open
+        }
+      }
+      return;
+    }
+    // Promote toast into Top Layer so it renders ABOVE open native <dialog> modals
+    if (el?.showPopover) {
+      try {
+        if (el.matches(':popover-open')) el.hidePopover?.();
+        el.showPopover();
+      } catch {
+        // fallback to fixed positioning
+      }
+    }
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Debounce search input
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchText), 180);
+    return () => clearTimeout(t);
+  }, [searchText]);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const st = await api.authStatus();
+      setAuth(st);
+    } catch {
+      setAuth({ auth_enabled: true, initialized: true, authenticated: false });
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshAuth();
+    const onUnauthorized = () => {
+      setAuth((prev) => (prev ? { ...prev, authenticated: false, user: null } : { auth_enabled: true, initialized: true, authenticated: false }));
+    };
+    window.addEventListener('tagflow:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('tagflow:unauthorized', onUnauthorized);
+  }, [refreshAuth]);
+
+  const isAuthed = Boolean(auth && (!auth.auth_enabled || auth.authenticated));
+
+  const fetchTracks = useCallback(async () => {
+    if (!isAuthed) return;
+    try {
+      const res = await api.listTracks({
+        view,
+        dir_prefix: activeDirPrefix,
+        album: activeAlbum,
+        artist: activeArtist,
+        q: debouncedSearch,
+        limit: 1500,
+      });
+      setTracks(res.tracks || []);
+      setStats(res.stats || EMPTY_STATS);
+      if (res.facets) setFacets(res.facets);
+      if (res.active_job) setActiveJob(res.active_job);
+      if (res.commit_state) setCommitState(res.commit_state);
+      setCommitBatches(res.commit_batches || []);
+      setActiveTrackId((prev) => {
+        if (prev && (res.tracks || []).some((t) => t.id === prev)) return prev;
+        return res.tracks?.[0]?.id ?? null;
+      });
+    } catch (err: any) {
+      notify(err.message || '加载曲库失败', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [isAuthed, view, activeDirPrefix, activeAlbum, activeArtist, debouncedSearch, notify]);
+
+  useEffect(() => {
+    if (isAuthed) {
+      fetchTracks();
+    }
+  }, [isAuthed, fetchTracks]);
+
+  // SSE live updates — never forces leaving the main workbench!
+  useEffect(() => {
+    if (!isAuthed) return;
+    const es = new EventSource('/api/events');
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'job_update' && msg.payload) {
+          const j = msg.payload as BatchJob;
+          setActiveJob(j);
+          if (j.status === 'completed' || j.status === 'cancelled') {
+            fetchTracks();
+          }
+        } else if (msg.type === 'item_update' && msg.payload) {
+          const item = msg.payload as JobItem;
+          setCurrentStageHint(item.stage);
+          // Optimistically update in-row status & traces right away
+          setTracks((prev) =>
+            prev.map((t) =>
+              t.id === item.track_id
+                ? {
+                    ...t,
+                    status: item.status,
+                    stage_text: item.stage,
+                    confidence: item.confidence,
+                    last_error_code: item.error_code,
+                    last_error_msg: item.error_message || item.review_reason,
+                    latest_job: item,
+                  }
+                : t
+            )
+          );
+          // If finished staging, fetch full track so Diff/cover shows up immediately in inspector
+          if (item.status === 'staged' || item.status === 'review' || item.status === 'failed') {
+            api
+              .getTrack(item.track_id)
+              .then((full) => {
+                setTracks((prev) => prev.map((t) => (t.id === full.id ? full : t)));
+              })
+              .catch(() => {});
+          }
+        } else if (msg.type === 'log' && msg.payload) {
+          const ts = new Date(msg.timestamp || Date.now()).toLocaleTimeString('zh-CN', { hour12: false });
+          setLogs((prev) => [
+            {
+              id: `${Date.now()}-${Math.random()}`,
+              time: ts,
+              level: msg.payload.level || 'info',
+              message: msg.payload.message || '',
+            },
+            ...prev.slice(0, 120),
+          ]);
+        } else if (msg.type === 'commit_state' && msg.payload) {
+          const cs = msg.payload as CommitState;
+          setCommitState(cs);
+          if (!cs.running) {
+            fetchTracks();
+          }
+        } else if (msg.type === 'scan_update' || msg.type === 'commit_update') {
+          fetchTracks();
+        }
+      } catch {
+        // ignore malformed ping
+      }
+    };
+    return () => es.close();
+  }, [isAuthed, fetchTracks]);
+
+  const activeTrack = useMemo(
+    () => tracks.find((t) => t.id === activeTrackId) || null,
+    [tracks, activeTrackId]
+  );
+
+  // Keyboard shortcuts: J/K or ArrowDown/ArrowUp navigate tracks, Space toggles preview, / focuses search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inInput) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (tracks.length === 0) return;
+
+      if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const idx = tracks.findIndex((t) => t.id === activeTrackId);
+        const next = tracks[Math.min(tracks.length - 1, Math.max(0, idx + 1))];
+        if (next) setActiveTrackId(next.id);
+      } else if (e.key === 'k' || e.key === 'K' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const idx = tracks.findIndex((t) => t.id === activeTrackId);
+        const prev = tracks[Math.max(0, idx - 1)];
+        if (prev) setActiveTrackId(prev.id);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        setPlayToggleSignal((n) => n + 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tracks, activeTrackId]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: tracks.length,
+    getScrollElement: () => listParentRef.current,
+    estimateSize: () => 56,
+    overscan: 12,
+  });
+
+  const allSelected = tracks.length > 0 && tracks.every((t) => selectedIds.has(t.id));
+  const selectedTracks = useMemo(() => tracks.filter((t) => selectedIds.has(t.id)), [tracks, selectedIds]);
+  const selectedStagedIds = useMemo(
+    () => selectedTracks.filter((t) => t.status === 'staged' || Boolean(t.staged)).map((t) => t.id),
+    [selectedTracks]
+  );
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(tracks.map((t) => t.id)));
+    }
+  };
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleStartScrape = async (ids?: string[], sources?: string[]) => {
+    const targetIds = ids && ids.length > 0 ? ids : Array.from(selectedIds);
+    if (targetIds.length === 0) {
+      notify('请先勾选至少一首曲目', 'error');
+      return;
+    }
+    try {
+      const job = await api.startScrape(targetIds, sources);
+      setDismissedJobId(null);
+      setActiveJob(job);
+      notify(`已启动刮削任务（共 ${job.total} 首），进度将原地实时刷新`, 'info');
+    } catch (err: any) {
+      notify(err.message || '启动刮削失败', 'error');
+    }
+  };
+
+  const handleUnstageAction = async () => {
+    const ids = selectedStagedIds.length > 0 ? selectedStagedIds : undefined;
+    try {
+      const res = await api.batchUnstage(ids);
+      await fetchTracks();
+      notify(`已取消 ${res.unstaged_count} 首曲目的待提交暂存`, 'info');
+    } catch (err: any) {
+      notify(err.message || '取消暂存失败', 'error');
+    }
+  };
+
+  const handleCommit = async (ids?: string[]) => {
+    setCommitting(true);
+    try {
+      const res = await api.commit(ids);
+      await fetchTracks();
+      if (res.failures && res.failures.length > 0) {
+        notify(`已落盘 ${res.succeeded} 首，另有 ${res.failures.length} 首写入失败`, 'error');
+      } else {
+        notify(`✓ 已原子写入 ${res.succeeded} 首音频（已记录 Undo 快照，随时可一键撤销）`, 'success');
+      }
+    } catch (err: any) {
+      notify(err.message || '提交失败', 'error');
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const undoableCount = commitBatches.filter((b) => !b.undone).length;
+
+  const filterTabs: { id: SmartView; label: string; count: number }[] = [
+    { id: 'all', label: '全部', count: stats.total },
+    { id: 'inbox', label: 'Inbox', count: stats.inbox },
+    { id: 'staged', label: '已暂存', count: stats.staged },
+    { id: 'review', label: '待审核', count: stats.review },
+    { id: 'failed', label: '失败待修', count: stats.failed },
+    { id: 'mismatch', label: '名标冲突', count: stats.mismatch },
+  ];
+
+  const handleLogout = async () => {
+    try {
+      await api.authLogout();
+    } finally {
+      setTracks([]);
+      setSelectedIds(new Set());
+      setActiveTrackId(null);
+      setAuth((prev) => (prev ? { ...prev, authenticated: false, user: null } : null));
+    }
+  };
+
+  if (!auth) {
+    return (
+      <div className="min-h-screen bg-zinc-950 text-zinc-400 flex items-center justify-center gap-2 text-xs">
+        <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> 正在检查会话状态...
+      </div>
+    );
+  }
+
+  if (auth.auth_enabled && !auth.authenticated) {
+    return (
+      <AuthGate
+        status={auth}
+        onSuccess={() => {
+          setLoading(true);
+          refreshAuth();
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
+      {/* Top Workbench Header */}
+      <header className="shrink-0 border-b border-zinc-800/90 bg-zinc-900/75 px-3 sm:px-4 py-2 sm:py-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2 sm:gap-3">
+          {/* Brand + Search */}
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white font-bold text-xs flex items-center justify-center shadow-sm">
+                TF
+              </div>
+              <div className="leading-tight hidden sm:block">
+                <div className="text-sm font-semibold tracking-tight">TagFlow</div>
+                <div className="text-[10px] text-zinc-400">曲库清洗工作台</div>
+              </div>
+            </div>
+
+            <div className="relative flex-1 max-w-md min-w-0">
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="检索歌名/艺人/专辑 (按 / 聚焦)"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950/90 pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+
+          {/* Mobile Compact Action Trigger (prevents button clipping on narrow screens) */}
+          <div className="flex md:hidden items-center gap-1.5 shrink-0">
+            {stats.staged > 0 && (
+              <button
+                type="button"
+                onClick={() => handleCommit()}
+                disabled={isCommitBusy}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white cursor-pointer"
+              >
+                {isCommitBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                {isCommitBusy && commitState?.total ? `${commitState.done}/${commitState.total}` : stats.staged}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowMobileActions(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-zinc-700 bg-zinc-800/80 text-zinc-100 cursor-pointer"
+              aria-label="打开全部操作菜单"
+            >
+              <Menu className="w-4 h-4" />
+              <span>操作</span>
+            </button>
+          </div>
+
+          {/* Desktop Primary Actions */}
+          <div className="hidden md:flex flex-wrap items-center gap-1.5 xl:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleStartScrape()}
+              disabled={selectedIds.size === 0}
+              className="inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white transition cursor-pointer"
+            >
+              <Play className="w-3 h-3 fill-current" /> 批量刮削 ({selectedIds.size})
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowBatchEdit(true)}
+              disabled={selectedIds.size === 0}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 transition cursor-pointer"
+            >
+              <Edit3 className="w-3 h-3" /> 批量编辑
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowOrganize(true)}
+              disabled={selectedIds.size === 0 || isCommitBusy}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-40 text-indigo-300 transition cursor-pointer"
+              title="按歌手/专辑整理归档目录（含迁移后目录树预览）"
+            >
+              <FolderSync className="w-3.5 h-3.5" /> 整理归档
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleCommit()}
+              disabled={stats.staged === 0 || isCommitBusy}
+              className="inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 text-white transition cursor-pointer"
+            >
+              {isCommitBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+              {isCommitBusy
+                ? commitState?.total
+                  ? `执行中 (${commitState.done}/${commitState.total})`
+                  : '执行中...'
+                : `提交变更 (${stats.staged})`}
+            </button>
+
+            {stats.staged > 0 && (
+              <button
+                type="button"
+                disabled={isCommitBusy}
+                onClick={handleUnstageAction}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-zinc-700 bg-zinc-900 hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/40 disabled:opacity-35 text-zinc-300 transition cursor-pointer"
+                title={selectedStagedIds.length > 0 ? '取消选中曲目的待提交暂存' : '清空全部待提交暂存变更'}
+              >
+                <X className="w-3.5 h-3.5" />
+                {selectedStagedIds.length > 0 ? `取消暂存 (${selectedStagedIds.length})` : `清空暂存 (${stats.staged})`}
+              </button>
+            )}
+
+            <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+
+            <button
+              type="button"
+              onClick={() => setShowUpload(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-zinc-800 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
+              title="上传本地音频文件到曲库"
+            >
+              <Upload className="w-3.5 h-3.5 text-indigo-400" /> 上传
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLibrary(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-zinc-800 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-indigo-400" /> 目录
+            </button>
+
+            <button
+              type="button"
+              onClick={async () => {
+                await api.scanRoots();
+                await fetchTracks();
+                notify('增量扫描完成', 'success');
+              }}
+              className="p-1.5 rounded-lg border border-zinc-800 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              title="增量重新扫描所有目录"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowUndo(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-zinc-800 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
+              title="查看历史提交明细并选择批次撤销"
+            >
+              <History className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden xl:inline">提交历史</span>
+              {undoableCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-zinc-800 text-[10px] tabular-nums text-zinc-300">
+                  {undoableCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLogs(true)}
+              className="p-1.5 rounded-lg border border-zinc-800 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              title="查看系统运行日志"
+              aria-label="查看系统运行日志"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={theme.quickToggle}
+              className="p-1.5 rounded-lg border border-zinc-800 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              title={`切换浅色/深色主题（当前：${theme.resolved === 'dark' ? '深色' : '浅色'}，可在设置中固定或跟随系统）`}
+              aria-label={theme.resolved === 'dark' ? '切换为浅色模式' : '切换为深色模式'}
+            >
+              {theme.resolved === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="p-1.5 rounded-lg border border-zinc-800 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              title="刮削与偏好设置"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+
+            {auth.auth_enabled && auth.user && (
+              <button
+                type="button"
+                onClick={() => setShowAccount(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-zinc-800 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
+                title="账号安全与退出登录"
+              >
+                <User className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="max-w-20 truncate">{auth.user.username}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Mobile Quick Selection Action Strip (only when tracks are selected on mobile) */}
+        {selectedIds.size > 0 && (
+          <div className="flex md:hidden items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-0.5">
+            <button
+              type="button"
+              onClick={() => handleStartScrape()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 text-white shrink-0 cursor-pointer"
+            >
+              <Play className="w-3 h-3 fill-current" /> 刮削 ({selectedIds.size})
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOrganize(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border border-indigo-500/40 bg-indigo-500/15 text-indigo-300 shrink-0 cursor-pointer"
+            >
+              <FolderSync className="w-3 h-3" /> 整理归档
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBatchEdit(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-zinc-700 bg-zinc-800 text-zinc-200 shrink-0 cursor-pointer"
+            >
+              <Edit3 className="w-3 h-3" /> 批量编辑
+            </button>
+            {selectedStagedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={handleUnstageAction}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-rose-500/40 bg-rose-500/10 text-rose-300 shrink-0 cursor-pointer"
+              >
+                <X className="w-3 h-3" /> 取消暂存 ({selectedStagedIds.length})
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Live Server-Side Commit / Organize / Undo Progress Capsule (survives browser refresh!) */}
+        {commitState?.running && (
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 space-y-1.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400 shrink-0" />
+                <span className="font-medium text-emerald-200 shrink-0">
+                  {commitState.operation === 'undo' ? '正在回滚撤销历史批次' : '正在原子落盘 / 整理归档'}
+                </span>
+                <span className="tabular-nums text-emerald-300 shrink-0">
+                  {commitState.done}/{commitState.total} (
+                  {commitState.total > 0 ? Math.round((commitState.done / commitState.total) * 100) : 0}%)
+                </span>
+                {commitState.current_file && (
+                  <span className="text-zinc-400 truncate max-w-md hidden sm:inline">
+                    · {commitState.current_file}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-emerald-300/90 tabular-nums shrink-0">
+                成功 {commitState.succeeded}
+                {commitState.failed > 0 ? ` · 失败 ${commitState.failed}` : ''}（刷新页面不会中断）
+              </div>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-200"
+                style={{
+                  width: `${commitState.total > 0 ? Math.min(100, Math.round((commitState.done / commitState.total) * 100)) : 0}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Persistent Live Task Capsule */}
+        <LiveTaskBar
+          job={activeJob && activeJob.id !== dismissedJobId ? activeJob : null}
+          currentStageHint={currentStageHint}
+          logs={logs}
+          onPause={(id) => api.pauseJob(id).then(setActiveJob)}
+          onResume={(id) => api.resumeJob(id).then(setActiveJob)}
+          onCancel={(id) => api.cancelJob(id).then(setActiveJob)}
+          onRetryFailed={(id) =>
+            api
+              .retryFailed(id)
+              .then((j) => {
+                setDismissedJobId(null);
+                setActiveJob(j);
+                notify(`已重新排队 ${j.total} 首失败项`, 'info');
+              })
+              .catch((e) => notify(e.message, 'error'))
+          }
+          onSelectView={(v) => {
+            setDimension('views');
+            setView(v);
+            setActiveDirPrefix('');
+            setActiveAlbum('');
+            setActiveArtist('');
+          }}
+          onDismiss={() => activeJob && setDismissedJobId(activeJob.id)}
+        />
+      </header>
+
+      {/* Mobile 3-Pane Switcher (< md only) */}
+      <div className="flex md:hidden shrink-0 border-b border-zinc-800 bg-zinc-900/60 px-2 py-1.5 gap-1 text-xs">
+        <button
+          type="button"
+          onClick={() => setMobilePane('browse')}
+          className={`flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg font-medium cursor-pointer ${
+            mobilePane === 'browse' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-100'
+          }`}
+        >
+          <FolderTree className="w-3.5 h-3.5" /> 浏览维度
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('list')}
+          className={`flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg font-medium cursor-pointer ${
+            mobilePane === 'list' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-100'
+          }`}
+        >
+          <ListMusic className="w-3.5 h-3.5" /> 曲目 ({tracks.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('detail')}
+          className={`flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg font-medium cursor-pointer ${
+            mobilePane === 'detail' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-100'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" /> 详情/Diff
+        </button>
+      </div>
+
+      {/* Main 3-Column High-Density Workbench */}
+      <div className="flex-1 min-h-0 flex flex-col md:grid md:grid-cols-12">
+        {/* Left Sidebar: 4 Browse Dimensions (Views / Folder Tree / Albums / Artists) */}
+        <BrowseSidebar
+          mobileVisible={mobilePane === 'browse'}
+          dimension={dimension}
+          onDimensionChange={setDimension}
+          stats={stats}
+          facets={facets}
+          view={view}
+          activeDirPrefix={activeDirPrefix}
+          activeAlbum={activeAlbum}
+          activeArtist={activeArtist}
+          onSelectView={(v) => {
+            setView(v);
+            setActiveDirPrefix('');
+            setActiveAlbum('');
+            setActiveArtist('');
+            setMobilePane('list');
+          }}
+          onSelectDirPrefix={(prefix) => {
+            setActiveDirPrefix(prefix);
+            setActiveAlbum('');
+            setActiveArtist('');
+            setView('all');
+            setMobilePane('list');
+          }}
+          onSelectAlbum={(alb) => {
+            setActiveAlbum(alb);
+            setActiveDirPrefix('');
+            setActiveArtist('');
+            setView('all');
+            setMobilePane('list');
+          }}
+          onSelectArtist={(art) => {
+            setActiveArtist(art);
+            setActiveDirPrefix('');
+            setActiveAlbum('');
+            setView('all');
+            setMobilePane('list');
+          }}
+          onBatchScrapeArtists={async () => {
+            try {
+              const res = await api.batchScrapeArtists();
+              notify(res.message, 'info');
+            } catch (err: any) {
+              notify(err.message || '启动批量补头像失败', 'error');
+            }
+          }}
+        />
+
+        {/* Center Column: Filter Tabs + Virtualized Track Table */}
+        <section
+          className={`${
+            mobilePane === 'list' ? 'flex flex-1' : 'hidden'
+          } md:flex md:col-span-5 lg:col-span-6 flex-col border-r border-zinc-800/80 min-h-0`}
+        >
+          {/* Actionable Status Tabs (Single-row accessible tabs) */}
+          <div className="shrink-0 px-3 pt-2 border-b border-zinc-800/90 flex items-center justify-between gap-2 bg-zinc-900/35">
+            <div role="tablist" aria-label="状态筛选" className="flex items-center gap-1 overflow-x-auto whitespace-nowrap">
+              {filterTabs.map((tab) => {
+                const selected = view === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => setView(tab.id)}
+                    className={`tf-tab px-2.5 pb-2 pt-1 text-xs transition cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                      selected ? 'text-indigo-300 font-medium' : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="tabular-nums text-[10px] px-1.5 py-0.2 rounded-full bg-zinc-800 text-zinc-400">
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="hidden xl:flex items-center gap-1.5 pb-1.5 text-[11px] text-zinc-500 shrink-0">
+              <kbd className="px-1 py-0.5 rounded border border-zinc-800 bg-zinc-900 font-mono text-[10px]">J</kbd>/
+              <kbd className="px-1 py-0.5 rounded border border-zinc-800 bg-zinc-900 font-mono text-[10px]">K</kbd> 切歌 ·
+              <kbd className="px-1 py-0.5 rounded border border-zinc-800 bg-zinc-900 font-mono text-[10px]">Space</kbd> 试听
+            </div>
+          </div>
+
+          {/* Active Dimension Filter Banner (when browsing by Folder / Album / Artist) */}
+          {(activeDirPrefix || activeAlbum || activeArtist) && (
+            <div className="shrink-0 px-3 py-1.5 border-b border-zinc-800/70 bg-indigo-500/10 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 min-w-0 text-indigo-200">
+                <span className="shrink-0 font-medium">
+                  {activeDirPrefix ? '目录:' : activeAlbum ? '专辑:' : '歌手:'}
+                </span>
+                <span className="truncate">
+                  {activeDirPrefix ||
+                    (activeAlbum === '__EMPTY__' ? '未分类专辑' : activeAlbum) ||
+                    (activeArtist === '__EMPTY__' ? '未知艺人' : activeArtist)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveDirPrefix('');
+                  setActiveAlbum('');
+                  setActiveArtist('');
+                }}
+                className="inline-flex items-center gap-0.5 text-[11px] text-indigo-300 hover:text-indigo-100 shrink-0 cursor-pointer"
+              >
+                <X className="w-3 h-3" /> 清除筛选
+              </button>
+            </div>
+          )}
+
+          {/* Artist Portrait & Management Banner when browsing a specific artist */}
+          {activeArtist && activeArtist !== '__EMPTY__' && (
+            <ArtistHeaderCard
+              artistName={activeArtist}
+              onUpdated={fetchTracks}
+              onNotify={notify}
+            />
+          )}
+
+          {/* Table Subheader */}
+          <div className="shrink-0 px-3 py-2 border-b border-zinc-800/70 bg-zinc-950/80 flex items-center gap-3 text-[11px] text-zinc-400">
+            <label className="flex items-center gap-2 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={allSelected}
+                onChange={toggleSelectAll}
+                className="accent-indigo-500"
+              />
+              <span>全选 ({tracks.length})</span>
+            </label>
+            <span className="flex-1 truncate">曲目 / 原地 Diff 预览</span>
+            <span className="w-14 text-right shrink-0">时长</span>
+            <span className="w-32 text-right shrink-0">实时状态</span>
+          </div>
+
+          {/* Virtualized Rows */}
+          {loading ? (
+            <div className="flex-1 flex items-center justify-center text-xs text-zinc-500 gap-2">
+              <Loader2 className="w-4 h-4 animate-spin" /> 正在加载曲库索引...
+            </div>
+          ) : tracks.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
+              <Disc3 className="w-10 h-10 text-zinc-700" />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-zinc-300">
+                  {stats.total === 0 ? '曲库为空，先添加一个音乐目录吧' : '当前筛选条件下没有匹配的曲目'}
+                </p>
+                <p className="text-xs text-zinc-500">
+                  {stats.total === 0
+                    ? '支持本机目录、NAS 挂载路径，也可以一键生成示例音频立刻体验完整链路。'
+                    : '你可以切换上方筛选 Tab 或清空搜索框。'}
+                </p>
+              </div>
+              {stats.total === 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowLibrary(true)}
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                  >
+                    + 添加曲库目录
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await api.seedDemo();
+                        await fetchTracks();
+                        notify('已生成 4 首示例音频！勾选后点击「批量刮削选中」即可体验', 'success');
+                      } catch (e: any) {
+                        notify(e.message, 'error');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> 加载示例音频体验
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div ref={listParentRef} className="flex-1 overflow-y-auto">
+              <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}>
+                {rowVirtualizer.getVirtualItems().map((vRow) => {
+                  const t = tracks[vRow.index];
+                  const isActive = t.id === activeTrackId;
+                  const isSelected = selectedIds.has(t.id);
+                  const stagedTitleChanged = t.staged && t.staged.proposed.title && t.staged.proposed.title !== t.title;
+                  const stagedAlbumChanged = t.staged && t.staged.proposed.album && t.staged.proposed.album !== t.album;
+
+                  return (
+                    <div
+                      key={t.id}
+                      onClick={() => {
+                        setActiveTrackId(t.id);
+                        if (window.innerWidth < 768) setMobilePane('detail');
+                      }}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className={`px-3 flex items-center gap-3 border-b border-zinc-800/60 cursor-pointer transition ${
+                        isActive ? 'bg-indigo-500/12' : 'hover:bg-zinc-900/70'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleSelectOne(t.id)}
+                        className="accent-indigo-500 shrink-0"
+                      />
+
+                      {/* Mini cover */}
+                      <div className="w-9 h-9 rounded-md bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0 flex items-center justify-center">
+                        {t.staged?.cover_temp_blob ? (
+                          <img
+                            src={`/api/tracks/${encodeURIComponent(t.id)}/cover?staged=1&blob=${encodeURIComponent(t.staged.cover_temp_blob)}`}
+                            alt=""
+                            loading="lazy"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : t.has_cover ? (
+                          <img
+                            src={`/api/tracks/${encodeURIComponent(t.id)}/cover?v=${t.mod_time}`}
+                            alt=""
+                            loading="lazy"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <Disc3 className="w-4 h-4 text-zinc-700" />
+                        )}
+                      </div>
+
+                      {/* Title / Artist / Inline Diff */}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className={`font-medium truncate ${stagedTitleChanged ? 'text-emerald-300' : 'text-zinc-100'}`}>
+                            {stagedTitleChanged ? t.staged!.proposed.title : t.title || t.file_name}
+                          </span>
+                          {stagedTitleChanged && (
+                            <span className="text-[10px] text-zinc-500 line-through truncate hidden sm:inline">
+                              {t.title}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 truncate mt-0.5">
+                          <span className="truncate">
+                            {t.staged?.proposed.artist || t.artist || '未知艺人'}
+                          </span>
+                          <span>·</span>
+                          <span className={`truncate ${stagedAlbumChanged ? 'text-emerald-300/90' : ''}`}>
+                            {t.staged?.proposed.album || t.album || '无专辑'}
+                          </span>
+                          {t.filename_mismatch && (
+                            <span
+                              className="px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[9px] shrink-0"
+                              title={t.mismatch_detail || '文件名与内嵌标签不一致'}
+                            >
+                              名/标冲突
+                            </span>
+                          )}
+                          {!t.has_lyrics && !t.staged?.proposed.lyrics && (
+                            <span className="px-1 rounded bg-zinc-800 text-zinc-500 text-[9px] shrink-0">无词</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="w-12 text-right text-[11px] text-zinc-500 tabular-nums shrink-0">
+                        {formatDuration(t.duration_ms)}
+                      </div>
+
+                      {/* In-row Live Status Pill */}
+                      <div className="w-32 flex items-center justify-end gap-1 shrink-0">
+                        <StatusPill track={t} />
+                        {(t.status === 'staged' || Boolean(t.staged)) && (
+                          <button
+                            type="button"
+                            disabled={isCommitBusy}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              try {
+                                await api.unstageTrack(t.id);
+                                await fetchTracks();
+                                notify(`已取消「${t.title || t.file_name}」的暂存变更`);
+                              } catch (err: any) {
+                                notify(err.message || '取消暂存失败', 'error');
+                              }
+                            }}
+                            className="p-0.5 rounded hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300 cursor-pointer"
+                            title="取消该曲目暂存"
+                            aria-label="取消该曲目暂存"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Right Column: Inspector / Error Triage / Diff */}
+        <aside
+          className={`${
+            mobilePane === 'detail' ? 'flex flex-1 flex-col' : 'hidden'
+          } md:block md:col-span-4 lg:col-span-4 bg-zinc-950/40 min-h-0 overflow-hidden`}
+        >
+          <div className="flex md:hidden items-center justify-between px-3 py-2 border-b border-zinc-800 bg-zinc-900/60 text-xs shrink-0">
+            <button
+              type="button"
+              onClick={() => setMobilePane('list')}
+              className="inline-flex items-center gap-1 text-indigo-300 font-medium cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> 返回曲目列表
+            </button>
+            <span className="text-zinc-500 truncate max-w-[55%]">{activeTrack?.file_name || ''}</span>
+          </div>
+          <div className="flex-1 min-h-0 h-full overflow-hidden">
+            <TrackInspector
+              track={activeTrack}
+              playToggleSignal={playToggleSignal}
+              commitBusy={isCommitBusy}
+              onTrackUpdated={(updated) => {
+                setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+                fetchTracks();
+              }}
+              onScrapeSingle={(id, sources) => handleStartScrape([id], sources)}
+              onCommitSingle={(id) => handleCommit([id])}
+              onNotify={notify}
+            />
+          </div>
+        </aside>
+      </div>
+
+      {/* Native <dialog> Modals */}
+      <LibraryModal
+        open={showLibrary}
+        onClose={() => setShowLibrary(false)}
+        onChanged={fetchTracks}
+        onNotify={notify}
+      />
+      <UploadModal
+        open={showUpload}
+        onClose={() => setShowUpload(false)}
+        onUploaded={fetchTracks}
+        onNotify={notify}
+      />
+      <BatchEditModal
+        open={showBatchEdit}
+        onClose={() => setShowBatchEdit(false)}
+        selectedTracks={selectedTracks}
+        onDone={fetchTracks}
+        onNotify={notify}
+      />
+      <OrganizeModal
+        open={showOrganize}
+        onClose={() => setShowOrganize(false)}
+        selectedTracks={selectedTracks}
+        onStaged={fetchTracks}
+        onNotify={notify}
+      />
+      <UndoHistoryModal
+        open={showUndo}
+        onClose={() => setShowUndo(false)}
+        batches={commitBatches}
+        onUndone={fetchTracks}
+        onNotify={notify}
+      />
+      <LogViewerModal open={showLogs} onClose={() => setShowLogs(false)} onNotify={notify} />
+      <SettingsModal
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
+        themeMode={theme.mode}
+        systemScheme={theme.systemScheme}
+        onThemeChange={theme.setMode}
+        onNotify={notify}
+      />
+      {auth.auth_enabled && auth.user && (
+        <AccountModal
+          open={showAccount}
+          onClose={() => setShowAccount(false)}
+          username={auth.user.username}
+          onLogout={handleLogout}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Mobile Full Action Sheet (<dialog>) so all operations are cleanly reachable on phones */}
+      <dialog
+        ref={mobileMenuRef}
+        onClose={(e) => {
+          e.currentTarget.returnValue = '';
+          setShowMobileActions(false);
+        }}
+        aria-labelledby="mobile-menu-title"
+        className="m-auto w-full max-w-[calc(100vw-1.5rem)] rounded-2xl border border-zinc-800 bg-zinc-900 text-zinc-100 p-0 shadow-2xl"
+      >
+        <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
+          <h1 id="mobile-menu-title" className="text-sm font-semibold">
+            全部操作
+          </h1>
+          <form method="dialog">
+            <button type="submit" aria-label="关闭" className="p-1 rounded-lg text-zinc-400 hover:bg-zinc-800 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </form>
+        </div>
+        <div className="p-4 grid grid-cols-2 gap-2 text-xs">
+          <button
+            type="button"
+            disabled={selectedIds.size === 0}
+            onClick={() => {
+              setShowMobileActions(false);
+              handleStartScrape();
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl bg-indigo-600 disabled:opacity-40 text-white font-medium cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" /> 批量刮削 ({selectedIds.size})
+          </button>
+          <button
+            type="button"
+            disabled={stats.staged === 0 || isCommitBusy}
+            onClick={() => {
+              setShowMobileActions(false);
+              handleCommit();
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl bg-emerald-600 disabled:opacity-40 text-white font-medium cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" /> {isCommitBusy ? '执行中...' : `提交变更 (${stats.staged})`}
+          </button>
+          <button
+            type="button"
+            disabled={selectedIds.size === 0 || isCommitBusy}
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowOrganize(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 disabled:opacity-40 text-indigo-300 font-medium cursor-pointer"
+          >
+            <FolderSync className="w-3.5 h-3.5" /> 整理归档
+          </button>
+          <button
+            type="button"
+            disabled={selectedIds.size === 0}
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowBatchEdit(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-700 bg-zinc-950/60 disabled:opacity-40 text-zinc-200 cursor-pointer"
+          >
+            <Edit3 className="w-3.5 h-3.5" /> 批量编辑
+          </button>
+          {stats.staged > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowMobileActions(false);
+                handleUnstageAction();
+              }}
+              className="col-span-2 flex items-center justify-center gap-2 p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-300 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              {selectedStagedIds.length > 0 ? `取消选中暂存 (${selectedStagedIds.length})` : `清空全部暂存 (${stats.staged})`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowUpload(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5 text-indigo-400" /> 上传音乐
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowLibrary(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-indigo-400" /> 曲库目录
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              setShowMobileActions(false);
+              await api.scanRoots();
+              await fetchTracks();
+              notify('增量扫描完成', 'success');
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-zinc-400" /> 增量扫描
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowUndo(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <History className="w-3.5 h-3.5 text-amber-400" /> 提交历史 ({undoableCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              theme.quickToggle();
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            {theme.resolved === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5 text-indigo-400" />}
+            切换{theme.resolved === 'dark' ? '浅色' : '深色'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowLogs(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <Terminal className="w-3.5 h-3.5 text-indigo-400" /> 系统日志
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              setShowSettings(true);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5 text-zinc-400" /> 偏好设置
+          </button>
+          {auth.auth_enabled && auth.user && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowMobileActions(false);
+                setShowAccount(true);
+              }}
+              className="col-span-2 flex items-center justify-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+            >
+              <User className="w-3.5 h-3.5 text-indigo-400" /> 账号与安全 ({auth.user.username})
+            </button>
+          )}
+        </div>
+      </dialog>
+
+      {/* Top-Layer Toast Notification (renders above native <dialog> modals) */}
+      <div
+        ref={toastRef}
+        {...({ popover: 'manual' } as any)}
+        role="status"
+        style={{ inset: 'auto 1rem 1rem auto', margin: 0 }}
+        className={`fixed bottom-4 right-4 z-50 max-w-md rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-2xl ${
+          !toast
+            ? 'hidden'
+            : toast.level === 'error'
+              ? 'bg-rose-950/95 border-rose-500/50 text-rose-100'
+              : toast.level === 'success'
+                ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-100'
+                : 'bg-zinc-900/95 border-zinc-700 text-zinc-100'
+        }`}
+      >
+        {toast?.msg}
+      </div>
+    </div>
+  );
+}
+
+function StatusPill({ track }: { track: Track }) {
+  switch (track.status) {
+    case 'queued':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-zinc-800 text-zinc-300 truncate max-w-full">
+          排队中
+        </span>
+      );
+    case 'running':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 text-indigo-200 border border-indigo-500/30 truncate max-w-full">
+          <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+          <span className="truncate">{track.stage_text || '刮削中'}</span>
+        </span>
+      );
+    case 'staged':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 truncate max-w-full">
+          <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">已暂存 {track.confidence ? `${track.confidence}%` : ''}</span>
+        </span>
+      );
+    case 'review':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 truncate max-w-full">
+          <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">待审核 {track.confidence ? `${track.confidence}%` : ''}</span>
+        </span>
+      );
+    case 'failed':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30 truncate max-w-full">
+          <XCircle className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">{track.last_error_code || '失败'}</span>
+        </span>
+      );
+    case 'committed':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-zinc-800/80 text-emerald-400 truncate max-w-full">
+          ✓ 已落盘
+        </span>
+      );
+    default:
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] text-zinc-500">
+          未处理
+        </span>
+      );
+  }
+}
+
+export default App;
