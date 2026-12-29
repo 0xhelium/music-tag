@@ -40,6 +40,9 @@ type Engine struct {
 	httpClient  *http.Client
 	sources     map[string]Source
 	netease     *NeteaseSource
+	itunes      *ITunesSource
+	mb          *MusicBrainzSource
+	qq          *QQMusicSource
 	lrclib      *LRCLIBSource
 	proxyURL    string
 }
@@ -56,7 +59,7 @@ func (e *Engine) Configure(proxyURL string) {
 	if e.httpClient != nil && e.proxyURL == proxyURL {
 		return
 	}
-	client := NewHTTPClient(proxyURL, 9*time.Second)
+	client := NewHTTPClient(proxyURL, 12*time.Second)
 	netease := NewNeteaseSource(client)
 	itunes := NewITunesSource(client)
 	mb := NewMusicBrainzSource(client)
@@ -66,6 +69,9 @@ func (e *Engine) Configure(proxyURL string) {
 	e.httpClient = client
 	e.proxyURL = proxyURL
 	e.netease = netease
+	e.itunes = itunes
+	e.mb = mb
+	e.qq = qq
 	e.lrclib = lrclib
 	e.sources = map[string]Source{
 		"netease":     netease,
@@ -75,8 +81,68 @@ func (e *Engine) Configure(proxyURL string) {
 	}
 }
 
-func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings model.AppSettings, preferredSources []string, onStage StageCallback) ScrapeOutcome {
+// ApplySettings dynamically propagates proxy, per-source pacing interval, and retry count.
+func (e *Engine) ApplySettings(settings model.AppSettings) {
 	e.Configure(settings.HTTPProxy)
+	delay := time.Duration(settings.ScrapeDelayMs) * time.Millisecond
+	retries := settings.ScrapeMaxRetries
+	if retries < 0 {
+		retries = 0
+	} else if retries > 6 {
+		retries = 6
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.netease != nil {
+		e.netease.SetPacing(delay, retries)
+	}
+	if e.itunes != nil {
+		e.itunes.SetPacing(delay, retries)
+	}
+	if e.mb != nil {
+		e.mb.SetPacing(delay, retries)
+	}
+	if e.qq != nil {
+		e.qq.SetPacing(delay, retries)
+	}
+	if e.lrclib != nil {
+		e.lrclib.SetPacing(delay, retries)
+	}
+}
+
+// FetchLyricsForCandidate enriches a chosen candidate with synchronized lyrics if missing.
+func (e *Engine) FetchLyricsForCandidate(ctx context.Context, track model.Track, cand *model.Candidate, settings model.AppSettings) (string, []model.SourceTrace) {
+	e.ApplySettings(settings)
+	e.mu.RLock()
+	netease := e.netease
+	lrclib := e.lrclib
+	e.mu.RUnlock()
+
+	q := ParseQueryFromTrack(track)
+	var traces []model.SourceTrace
+	if netease != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		lrc, lTrace := netease.FetchLyrics(lCtx, q, cand, settings.WriteLrcTrans)
+		cancel()
+		traces = append(traces, lTrace)
+		if lrc != "" {
+			return lrc, traces
+		}
+	}
+	if lrclib != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, cand, false)
+		cancel()
+		traces = append(traces, lTrace)
+		if lrc != "" {
+			return lrc, traces
+		}
+	}
+	return "", traces
+}
+
+func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings model.AppSettings, preferredSources []string, onStage StageCallback) ScrapeOutcome {
+	e.ApplySettings(settings)
 	e.mu.RLock()
 	sourcesMap := e.sources
 	netease := e.netease
@@ -131,13 +197,19 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		}
 	}
 
-	// Query metadata sources sequentially with short per-source timeout so traces stream clearly
+	// Per-source timeout leaves room for rate-limit backoff & retries
+	perSourceTimeout := time.Duration(12+settings.ScrapeMaxRetries*8) * time.Second
+	if perSourceTimeout > 40*time.Second {
+		perSourceTimeout = 40 * time.Second
+	}
+
+	// Query metadata sources sequentially with retry-aware per-source timeout so traces stream clearly
 	for _, src := range metaSources {
 		if ctx.Err() != nil {
 			break
 		}
 		emit("检索 " + src.DisplayName())
-		sCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
+		sCtx, cancel := context.WithTimeout(ctx, perSourceTimeout)
 		cands, tr := src.Search(sCtx, q)
 		cancel()
 
@@ -259,8 +331,9 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	// Fetch lyrics (Netease first for Chinese/bilingual, fallback LRCLIB)
 	emit("拉取同步 LRC 歌词")
 	var lyrics string
+	lyricsTimeout := time.Duration(10+settings.ScrapeMaxRetries*4) * time.Second
 	if netease != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
 		lrc, lTrace := netease.FetchLyrics(lCtx, q, &fused, settings.WriteLrcTrans)
 		cancel()
 		traces = append(traces, lTrace)
@@ -269,7 +342,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		}
 	}
 	if lyrics == "" && lrclib != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
 		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, &fused, false)
 		cancel()
 		traces = append(traces, lTrace)
@@ -353,7 +426,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 }
 
 func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Track, settings model.AppSettings) ScrapeOutcome {
-	e.Configure(settings.HTTPProxy)
+	e.ApplySettings(settings)
 	e.mu.RLock()
 	sourcesMap := e.sources
 	netease := e.netease

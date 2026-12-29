@@ -4,53 +4,60 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
 )
 
 type ITunesSource struct {
-	client  *http.Client
-	limiter *RateLimiter
+	client     *http.Client
+	limiter    *RateLimiter
+	maxRetries atomic.Int32
 }
 
 func NewITunesSource(client *http.Client) *ITunesSource {
-	return &ITunesSource{
+	it := &ITunesSource{
 		client:  client,
-		limiter: NewRateLimiter(300 * time.Millisecond),
+		limiter: NewRateLimiter(500 * time.Millisecond),
 	}
+	it.maxRetries.Store(3)
+	return it
+}
+
+func (it *ITunesSource) SetPacing(delay time.Duration, maxRetries int) {
+	it.limiter.SetInterval(delay)
+	it.maxRetries.Store(int32(maxRetries))
 }
 
 func (it *ITunesSource) Name() string        { return "itunes" }
 func (it *ITunesSource) DisplayName() string { return "Apple Music" }
 
-func (it *ITunesSource) searchCountry(ctx context.Context, kw, country string) ([]model.Candidate, int, error, string) {
-	if err := it.limiter.Wait(ctx); err != nil {
-		return nil, 0, err, ""
-	}
+func (it *ITunesSource) searchCountry(ctx context.Context, kw, country string) ([]model.Candidate, int, int, error, string) {
 	u := fmt.Sprintf("https://itunes.apple.com/search?term=%s&media=music&entity=song&limit=8&country=%s",
 		url.QueryEscape(kw), country)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	pol := DefaultRetryPolicy()
+	pol.MaxRetries = int(it.maxRetries.Load())
+	res, err := DoWithRetry(ctx, it.client, it.limiter, it.DisplayName(), pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "TagFlow/0.1")
+		return req, nil
+	}, nil)
 	if err != nil {
-		return nil, 0, err, ""
+		return nil, res.StatusCode, res.Retries, err, string(res.Body)
 	}
-	req.Header.Set("User-Agent", "TagFlow/0.1")
-
-	resp, err := it.client.Do(req)
-	if err != nil {
-		return nil, 0, err, ""
+	if res.StatusCode >= 400 {
+		return nil, res.StatusCode, res.Retries, nil, string(res.Body)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= 400 {
-		return nil, resp.StatusCode, nil, string(body)
-	}
+	body := res.Body
 
 	var parsed struct {
 		ResultCount int `json:"resultCount"`
@@ -71,7 +78,7 @@ func (it *ITunesSource) searchCountry(ctx context.Context, kw, country string) (
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, resp.StatusCode, err, string(body)
+		return nil, res.StatusCode, res.Retries, err, string(body)
 	}
 
 	out := make([]model.Candidate, 0, len(parsed.Results))
@@ -117,7 +124,7 @@ func (it *ITunesSource) searchCountry(ctx context.Context, kw, country string) (
 			},
 		})
 	}
-	return out, resp.StatusCode, nil, ""
+	return out, res.StatusCode, res.Retries, nil, ""
 }
 
 func (it *ITunesSource) Search(ctx context.Context, q Query) ([]model.Candidate, model.SourceTrace) {
@@ -134,17 +141,19 @@ func (it *ITunesSource) Search(ctx context.Context, q Query) ([]model.Candidate,
 		return nil, trace
 	}
 
-	cands, status, err, raw := it.searchCountry(ctx, kw, "CN")
+	cands, status, retries, err, raw := it.searchCountry(ctx, kw, "CN")
 	if err == nil && status < 400 && len(cands) == 0 {
 		// Fallback to US store for international/JP tracks not on CN store
-		cands, status, err, raw = it.searchCountry(ctx, kw, "US")
+		var r2 int
+		cands, status, r2, err, raw = it.searchCountry(ctx, kw, "US")
+		retries += r2
 	}
 
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil || status >= 400 {
 		code, msg := ClassifyHTTPError(status, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
+		trace.Detail = appendRetryNote(msg, retries)
 		trace.RawLog = raw
 		return nil, trace
 	}
@@ -155,7 +164,7 @@ func (it *ITunesSource) Search(ctx context.Context, q Query) ([]model.Candidate,
 	}
 
 	trace.OK = true
-	trace.Detail = fmt.Sprintf("命中 %d 条候选（含 1200×1200 高清封面）", len(cands))
+	trace.Detail = appendRetryNote(fmt.Sprintf("命中 %d 条候选（含 1200×1200 高清封面）", len(cands)), retries)
 	return cands, trace
 }
 
@@ -182,22 +191,24 @@ func (it *ITunesSource) FetchByURL(ctx context.Context, rawURL string, track mod
 	}
 
 	u := fmt.Sprintf("https://itunes.apple.com/lookup?id=%s&entity=song&country=%s", lookupID, country)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		trace.ErrorCode = "NETWORK_ERROR"
-		trace.Detail = err.Error()
-		return nil, trace
-	}
-	resp, err := it.client.Do(req)
+	pol := DefaultRetryPolicy()
+	pol.MaxRetries = int(it.maxRetries.Load())
+	httpRes, err := DoWithRetry(ctx, it.client, it.limiter, "Apple Music 定向抓取", pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "TagFlow/0.1")
+		return req, nil
+	}, nil)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
-	if err != nil {
-		code, msg := ClassifyHTTPError(0, err)
+	if err != nil || httpRes.StatusCode >= 400 {
+		code, msg := ClassifyHTTPError(httpRes.StatusCode, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
 		return nil, trace
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body := httpRes.Body
 
 	var parsed struct {
 		Results []struct {

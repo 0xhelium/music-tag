@@ -4,51 +4,53 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
 )
 
 type MusicBrainzSource struct {
-	client  *http.Client
-	limiter *RateLimiter
+	client     *http.Client
+	limiter    *RateLimiter
+	maxRetries atomic.Int32
 }
 
 func NewMusicBrainzSource(client *http.Client) *MusicBrainzSource {
 	// MusicBrainz enforces <= 1 req/sec per User-Agent
-	return &MusicBrainzSource{
+	m := &MusicBrainzSource{
 		client:  client,
-		limiter: NewRateLimiter(1100 * time.Millisecond),
+		limiter: NewRateLimiter(1150 * time.Millisecond),
 	}
+	m.maxRetries.Store(3)
+	return m
+}
+
+func (m *MusicBrainzSource) SetPacing(delay time.Duration, maxRetries int) {
+	m.limiter.SetInterval(delay)
+	m.maxRetries.Store(int32(maxRetries))
 }
 
 func (m *MusicBrainzSource) Name() string        { return "musicbrainz" }
 func (m *MusicBrainzSource) DisplayName() string { return "MusicBrainz" }
 
-func (m *MusicBrainzSource) doGet(ctx context.Context, rawURL string) ([]byte, int, error) {
-	if err := m.limiter.Wait(ctx); err != nil {
-		return nil, 0, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("User-Agent", "TagFlow/0.1.0 (https://github.com/tagflow/music-tag)")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return body, resp.StatusCode, err
+func (m *MusicBrainzSource) doGet(ctx context.Context, rawURL string) (HTTPResult, error) {
+	pol := DefaultRetryPolicy()
+	pol.MaxRetries = int(m.maxRetries.Load())
+	return DoWithRetry(ctx, m.client, m.limiter, m.DisplayName(), pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "TagFlow/0.1.0 (https://github.com/0xhelium/music-tag)")
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	}, nil)
 }
 
 func (m *MusicBrainzSource) Search(ctx context.Context, q Query) ([]model.Candidate, model.SourceTrace) {
@@ -69,13 +71,14 @@ func (m *MusicBrainzSource) Search(ctx context.Context, q Query) ([]model.Candid
 	mbQuery := strings.Join(parts, " AND ")
 
 	u := fmt.Sprintf("https://musicbrainz.org/ws/2/recording/?query=%s&fmt=json&limit=6", url.QueryEscape(mbQuery))
-	body, status, err := m.doGet(ctx, u)
+	httpRes, err := m.doGet(ctx, u)
+	body, status := httpRes.Body, httpRes.StatusCode
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil || status >= 400 {
 		code, msg := ClassifyHTTPError(status, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
-		trace.RawLog = fmt.Sprintf("status=%d err=%v", status, err)
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
+		trace.RawLog = fmt.Sprintf("status=%d retries=%d err=%v", status, httpRes.Retries, err)
 		return nil, trace
 	}
 
@@ -215,7 +218,7 @@ func (m *MusicBrainzSource) Search(ctx context.Context, q Query) ([]model.Candid
 	}
 
 	trace.OK = true
-	trace.Detail = fmt.Sprintf("命中 %d 条发行版记录", len(cands))
+	trace.Detail = appendRetryNote(fmt.Sprintf("命中 %d 条发行版记录", len(cands)), httpRes.Retries)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	return cands, trace
 }
@@ -236,12 +239,13 @@ func (m *MusicBrainzSource) FetchByURL(ctx context.Context, rawURL string, track
 	if match := reMBReleaseURL.FindStringSubmatch(rawURL); len(match) == 2 {
 		relID := match[1]
 		u := fmt.Sprintf("https://musicbrainz.org/ws/2/release/%s?inc=recordings+artists&fmt=json", relID)
-		body, status, err := m.doGet(ctx, u)
+		httpRes, err := m.doGet(ctx, u)
+		body, status := httpRes.Body, httpRes.StatusCode
 		trace.ElapsedMs = time.Since(start).Milliseconds()
 		if err != nil || status >= 400 {
 			code, msg := ClassifyHTTPError(status, err)
 			trace.ErrorCode = code
-			trace.Detail = msg
+			trace.Detail = appendRetryNote(msg, httpRes.Retries)
 			return nil, trace
 		}
 		var rel struct {

@@ -151,32 +151,36 @@ func AnalyzeTrackWithAI(
 		"temperature": 0.1,
 	}
 	raw, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, buildChatEndpoint(cfg.AIBaseURL), bytes.NewReader(raw))
-	if err != nil {
-		trace.ErrorCode = "NETWORK_ERROR"
-		trace.Detail = err.Error()
-		return nil, trace
+	endpoint := buildChatEndpoint(cfg.AIBaseURL)
+	pol := RetryPolicy{
+		MaxRetries:  minInt(maxInt(cfg.ScrapeMaxRetries, 1), 3),
+		BaseBackoff: 2 * time.Second,
+		MaxBackoff:  12 * time.Second,
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(cfg.AIAPIKey) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.AIAPIKey))
-	}
-
-	resp, err := client.Do(req)
+	httpRes, err := DoWithRetry(ctx, client, nil, "AI 研判 ("+cfg.AIModel+")", pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if strings.TrimSpace(cfg.AIAPIKey) != "" {
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.AIAPIKey))
+		}
+		return req, nil
+	}, nil)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil {
 		code, msg := ClassifyHTTPError(0, err)
 		trace.ErrorCode = code
-		trace.Detail = "AI 请求失败: " + msg
+		trace.Detail = appendRetryNote("AI 请求失败: "+msg, httpRes.Retries)
 		trace.RawLog = err.Error()
 		return nil, trace
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode >= 400 {
-		code, msg := ClassifyHTTPError(resp.StatusCode, nil)
+	body := httpRes.Body
+	if httpRes.StatusCode >= 400 {
+		code, msg := ClassifyHTTPError(httpRes.StatusCode, nil)
 		trace.ErrorCode = code
-		trace.Detail = fmt.Sprintf("AI 返回 HTTP %d (%s)", resp.StatusCode, msg)
+		trace.Detail = appendRetryNote(fmt.Sprintf("AI 返回 HTTP %d (%s)", httpRes.StatusCode, msg), httpRes.Retries)
 		trace.RawLog = string(body)
 		return nil, trace
 	}

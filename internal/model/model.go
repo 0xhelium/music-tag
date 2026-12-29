@@ -262,13 +262,16 @@ type CommitState struct {
 }
 
 type AppSettings struct {
-	SourcesOrder        []string `json:"sources_order"`     // e.g. ["netease", "itunes", "musicbrainz", "qqmusic", "lrclib"]
-	AutoStageThresh     int      `json:"auto_stage_thresh"` // default 88
-	MinCoverSize        int      `json:"min_cover_size"`    // default 600
-	LyricsMode          string   `json:"lyrics_mode"`       // embedded | sidecar | both
-	WriteLrcTrans       bool     `json:"write_lrc_trans"`   // merge translated lyrics
-	RenameTemplate      string   `json:"rename_template"`   // e.g. "{artist} - {title}"
-	SubsonicURL         string   `json:"subsonic_url"`      // optional Navidrome webhook
+	SourcesOrder        []string `json:"sources_order"`      // e.g. ["netease", "itunes", "musicbrainz", "qqmusic", "lrclib"]
+	AutoStageThresh     int      `json:"auto_stage_thresh"`  // default 85
+	MinCoverSize        int      `json:"min_cover_size"`     // default 600
+	ScrapeConcurrency   int      `json:"scrape_concurrency"` // default 2 (1..8)
+	ScrapeDelayMs       int      `json:"scrape_delay_ms"`    // default 600ms per-source pacing
+	ScrapeMaxRetries    int      `json:"scrape_max_retries"` // default 3 (0..6) on rate-limit/5xx
+	LyricsMode          string   `json:"lyrics_mode"`        // embedded | sidecar | both
+	WriteLrcTrans       bool     `json:"write_lrc_trans"`    // merge translated lyrics
+	RenameTemplate      string   `json:"rename_template"`    // e.g. "{artist} - {title}"
+	SubsonicURL         string   `json:"subsonic_url"`       // optional Navidrome webhook
 	SubsonicUser        string   `json:"subsonic_user"`
 	SubsonicPassword    string   `json:"subsonic_password"`
 	HTTPProxy           string   `json:"http_proxy"`
@@ -287,6 +290,9 @@ func DefaultSettings() AppSettings {
 		SourcesOrder:      []string{"netease", "itunes", "musicbrainz", "qqmusic", "lrclib"},
 		AutoStageThresh:   85,
 		MinCoverSize:      600,
+		ScrapeConcurrency: 2,
+		ScrapeDelayMs:     600,
+		ScrapeMaxRetries:  3,
 		LyricsMode:        "embedded",
 		WriteLrcTrans:     true,
 		RenameTemplate:    "{track} - {title}",

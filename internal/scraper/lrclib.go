@@ -3,25 +3,33 @@ package scraper
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
 )
 
 type LRCLIBSource struct {
-	client  *http.Client
-	limiter *RateLimiter
+	client     *http.Client
+	limiter    *RateLimiter
+	maxRetries atomic.Int32
 }
 
 func NewLRCLIBSource(client *http.Client) *LRCLIBSource {
-	return &LRCLIBSource{
+	l := &LRCLIBSource{
 		client:  client,
-		limiter: NewRateLimiter(250 * time.Millisecond),
+		limiter: NewRateLimiter(350 * time.Millisecond),
 	}
+	l.maxRetries.Store(3)
+	return l
+}
+
+func (l *LRCLIBSource) SetPacing(delay time.Duration, maxRetries int) {
+	l.limiter.SetInterval(delay)
+	l.maxRetries.Store(int32(maxRetries))
 }
 
 func (l *LRCLIBSource) Name() string        { return "lrclib" }
@@ -50,11 +58,6 @@ func (l *LRCLIBSource) FetchLyrics(ctx context.Context, q Query, chosen *model.C
 		trace.Detail = "缺少歌名，跳过歌词查询"
 		return "", trace
 	}
-	if err := l.limiter.Wait(ctx); err != nil {
-		trace.ErrorCode = "TIMEOUT"
-		trace.Detail = "请求被取消"
-		return "", trace
-	}
 
 	params := url.Values{}
 	params.Set("track_name", title)
@@ -66,30 +69,24 @@ func (l *LRCLIBSource) FetchLyrics(ctx context.Context, q Query, chosen *model.C
 	}
 
 	u := "https://lrclib.net/api/search?" + params.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		trace.ErrorCode = "NETWORK_ERROR"
-		trace.Detail = err.Error()
-		return "", trace
-	}
-	req.Header.Set("User-Agent", "TagFlow/0.1.0 (https://github.com/tagflow/music-tag)")
-
-	resp, err := l.client.Do(req)
+	pol := DefaultRetryPolicy()
+	pol.MaxRetries = int(l.maxRetries.Load())
+	httpRes, err := DoWithRetry(ctx, l.client, l.limiter, l.DisplayName(), pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "TagFlow/0.1.0 (https://github.com/0xhelium/music-tag)")
+		return req, nil
+	}, nil)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
-	if err != nil {
-		code, msg := ClassifyHTTPError(0, err)
+	if err != nil || httpRes.StatusCode >= 400 {
+		code, msg := ClassifyHTTPError(httpRes.StatusCode, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
 		return "", trace
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode >= 400 {
-		code, msg := ClassifyHTTPError(resp.StatusCode, nil)
-		trace.ErrorCode = code
-		trace.Detail = msg
-		return "", trace
-	}
+	body := httpRes.Body
 
 	var items []struct {
 		TrackName    string  `json:"trackName"`

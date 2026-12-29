@@ -141,8 +141,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/organize/preview", s.handleOrganizePreview)
 	s.mux.HandleFunc("POST /api/organize/stage", s.handleOrganizeStage)
 
-	// Jobs
+	// Jobs & Batch Review
 	s.mux.HandleFunc("POST /api/jobs/scrape", s.handleStartScrape)
+	s.mux.HandleFunc("POST /api/jobs/ai-review", s.handleStartAIReview)
+	s.mux.HandleFunc("POST /api/review/batch-accept", s.handleReviewBatchAccept)
+	s.mux.HandleFunc("POST /api/review/batch-dismiss", s.handleReviewBatchDismiss)
 	s.mux.HandleFunc("GET /api/jobs/latest", s.handleLatestJob)
 	s.mux.HandleFunc("POST /api/jobs/{id}/pause", s.handlePauseJob)
 	s.mux.HandleFunc("POST /api/jobs/{id}/resume", s.handleResumeJob)
@@ -1596,11 +1599,32 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if cfg.ScrapeConcurrency < 1 {
+		cfg.ScrapeConcurrency = 1
+	} else if cfg.ScrapeConcurrency > 8 {
+		cfg.ScrapeConcurrency = 8
+	}
+	if cfg.ScrapeDelayMs < 0 {
+		cfg.ScrapeDelayMs = 0
+	} else if cfg.ScrapeDelayMs > 10000 {
+		cfg.ScrapeDelayMs = 10000
+	}
+	if cfg.ScrapeMaxRetries < 0 {
+		cfg.ScrapeMaxRetries = 0
+	} else if cfg.ScrapeMaxRetries > 6 {
+		cfg.ScrapeMaxRetries = 6
+	}
 	if err := s.store.SaveSettings(cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.engine.Configure(cfg.HTTPProxy)
+	s.engine.ApplySettings(cfg)
+	logger.Module("settings").Info("已保存刮削与系统设置",
+		"concurrency", cfg.ScrapeConcurrency,
+		"delay_ms", cfg.ScrapeDelayMs,
+		"max_retries", cfg.ScrapeMaxRetries,
+		"auto_stage_thresh", cfg.AutoStageThresh,
+	)
 	writeJSON(w, http.StatusOK, cfg)
 }
 

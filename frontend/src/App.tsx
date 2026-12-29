@@ -3,7 +3,9 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bot,
   Check,
+  CheckCheck,
   CheckCircle2,
   Disc3,
   Edit3,
@@ -102,6 +104,8 @@ export function App() {
 
   const [loading, setLoading] = useState(true);
   const [committing, setCommitting] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewMinConf, setReviewMinConf] = useState(0);
   const [commitState, setCommitState] = useState<CommitState | null>(null);
   const [playToggleSignal, setPlayToggleSignal] = useState(0);
 
@@ -332,6 +336,10 @@ export function App() {
     () => selectedTracks.filter((t) => t.status === 'staged' || Boolean(t.staged)).map((t) => t.id),
     [selectedTracks]
   );
+  const selectedReviewIds = useMemo(
+    () => selectedTracks.filter((t) => t.status === 'review').map((t) => t.id),
+    [selectedTracks]
+  );
 
   const toggleSelectAll = () => {
     if (allSelected) {
@@ -374,6 +382,60 @@ export function App() {
       notify(`已取消 ${res.unstaged_count} 首曲目的待提交暂存`, 'info');
     } catch (err: any) {
       notify(err.message || '取消暂存失败', 'error');
+    }
+  };
+
+  const handleBatchAcceptReview = async () => {
+    const ids = selectedReviewIds.length > 0 ? selectedReviewIds : undefined;
+    setReviewBusy(true);
+    try {
+      const res = await api.reviewBatchAccept(ids, reviewMinConf);
+      await fetchTracks();
+      if (res.accepted_count === 0) {
+        notify(`没有符合条件的待审曲目被采纳（已跳过 ${res.skipped_count} 首）`, 'info');
+      } else {
+        notify(
+          `✓ 已批量采用首选并暂存 ${res.accepted_count} 首${res.skipped_count > 0 ? `（跳过 ${res.skipped_count} 首）` : ''}`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      notify(err.message || '批量采用待审失败', 'error');
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const handleBatchDismissReview = async () => {
+    const ids = selectedReviewIds.length > 0 ? selectedReviewIds : undefined;
+    setReviewBusy(true);
+    try {
+      const res = await api.reviewBatchDismiss(ids);
+      await fetchTracks();
+      notify(`已将 ${res.dismissed_count} 首待审曲目移出待审队列（未改动原文件）`, 'info');
+    } catch (err: any) {
+      notify(err.message || '移出待审失败', 'error');
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const handleStartAIReview = async () => {
+    const ids = selectedReviewIds.length > 0 ? selectedReviewIds : undefined;
+    setReviewBusy(true);
+    try {
+      const job = await api.startAIReview(ids, Math.max(reviewMinConf, 70));
+      setDismissedJobId(null);
+      setActiveJob(job);
+      notify(`已启动 AI 批量审核选源（共 ${job.total} 首），符合把握度的将自动加入暂存区`, 'info');
+    } catch (err: any) {
+      const msg = err.message || '启动 AI 批量审核失败';
+      notify(msg, 'error');
+      if (msg.includes('配置 AI')) {
+        setShowSettings(true);
+      }
+    } finally {
+      setReviewBusy(false);
     }
   };
 
@@ -890,6 +952,62 @@ export function App() {
               onUpdated={fetchTracks}
               onNotify={notify}
             />
+          )}
+
+          {/* Contextual Batch Review & AI Auto-Select Action Bar */}
+          {((view === 'review' && stats.review > 0) || selectedReviewIds.length > 0) && (
+            <div className="shrink-0 px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-amber-200 min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="font-medium shrink-0">待审批量处理</span>
+                <span className="text-[11px] text-amber-300/90 tabular-nums">
+                  ({selectedReviewIds.length > 0 ? `已选 ${selectedReviewIds.length} 首` : `全部 ${stats.review} 首`})
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="批量采纳最低置信度"
+                  value={reviewMinConf}
+                  onChange={(e) => setReviewMinConf(Number(e.target.value))}
+                  className="rounded-md border border-amber-500/30 bg-zinc-950/80 px-2 py-1 text-[11px] text-zinc-200"
+                  title="仅对置信度达到该阈值的候选生效"
+                >
+                  <option value={0}>不限置信度</option>
+                  <option value={70}>置信度 ≥ 70%</option>
+                  <option value={75}>置信度 ≥ 75%</option>
+                  <option value={80}>置信度 ≥ 80%</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={reviewBusy || isCommitBusy}
+                  onClick={handleBatchAcceptReview}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white cursor-pointer"
+                  title="直接采纳每首待审曲目的第 1 条最佳候选并加入暂存区"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                  {reviewBusy ? '处理中...' : '批量采用首选'}
+                </button>
+                <button
+                  type="button"
+                  disabled={reviewBusy || isCommitBusy}
+                  onClick={handleStartAIReview}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white cursor-pointer"
+                  title="让 AI 逐首比对文件名、时长与多源候选，自动选出最可靠版本并暂存"
+                >
+                  <Bot className="w-3.5 h-3.5" />
+                  AI 批量选源
+                </button>
+                <button
+                  type="button"
+                  disabled={reviewBusy || isCommitBusy}
+                  onClick={handleBatchDismissReview}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 disabled:opacity-40 text-zinc-300 cursor-pointer"
+                  title="将待审曲目重置为未处理（不改动音频文件）"
+                >
+                  忽略移出
+                </button>
+              </div>
+            </div>
           )}
 
           {/* Table Subheader */}

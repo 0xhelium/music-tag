@@ -179,6 +179,9 @@ export interface AppSettings {
   sources_order: string[];
   auto_stage_thresh: number;
   min_cover_size: number;
+  scrape_concurrency: number;
+  scrape_delay_ms: number;
+  scrape_max_retries: number;
   lyrics_mode: 'embedded' | 'sidecar' | 'both';
   write_lrc_trans: boolean;
   rename_template: string;

@@ -5,26 +5,49 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
 )
 
 type QQMusicSource struct {
-	client  *http.Client
-	limiter *RateLimiter
+	client     *http.Client
+	limiter    *RateLimiter
+	maxRetries atomic.Int32
 }
 
 func NewQQMusicSource(client *http.Client) *QQMusicSource {
-	return &QQMusicSource{
+	q := &QQMusicSource{
 		client:  client,
-		limiter: NewRateLimiter(400 * time.Millisecond),
+		limiter: NewRateLimiter(500 * time.Millisecond),
 	}
+	q.maxRetries.Store(3)
+	return q
+}
+
+func (q *QQMusicSource) SetPacing(delay time.Duration, maxRetries int) {
+	q.limiter.SetInterval(delay)
+	q.maxRetries.Store(int32(maxRetries))
+}
+
+func (q *QQMusicSource) doPost(ctx context.Context, rawBody []byte) (HTTPResult, error) {
+	pol := DefaultRetryPolicy()
+	pol.MaxRetries = int(q.maxRetries.Load())
+	return DoWithRetry(ctx, q.client, q.limiter, q.DisplayName(), pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(rawBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+		req.Header.Set("Referer", "https://y.qq.com/")
+		return req, nil
+	}, nil)
 }
 
 func (q *QQMusicSource) Name() string        { return "qqmusic" }
@@ -41,11 +64,6 @@ func (q *QQMusicSource) Search(ctx context.Context, query Query) ([]model.Candid
 	if kw == "" {
 		trace.ErrorCode = "NO_MATCH"
 		trace.Detail = "缺少检索关键词"
-		return nil, trace
-	}
-	if err := q.limiter.Wait(ctx); err != nil {
-		trace.ErrorCode = "TIMEOUT"
-		trace.Detail = "等待限流时取消"
 		return nil, trace
 	}
 
@@ -69,34 +87,16 @@ func (q *QQMusicSource) Search(ctx context.Context, query Query) ([]model.Candid
 	}
 	rawBody, _ := json.Marshal(payload)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(rawBody))
-	if err != nil {
-		trace.ErrorCode = "NETWORK_ERROR"
-		trace.Detail = err.Error()
-		return nil, trace
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", "https://y.qq.com/")
-
-	resp, err := q.client.Do(req)
+	httpRes, err := q.doPost(ctx, rawBody)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
-	if err != nil {
-		code, msg := ClassifyHTTPError(0, err)
+	if err != nil || httpRes.StatusCode >= 400 {
+		code, msg := ClassifyHTTPError(httpRes.StatusCode, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
-		trace.RawLog = err.Error()
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
+		trace.RawLog = string(httpRes.Body)
 		return nil, trace
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= 400 {
-		code, msg := ClassifyHTTPError(resp.StatusCode, nil)
-		trace.ErrorCode = code
-		trace.Detail = msg
-		trace.RawLog = string(body)
-		return nil, trace
-	}
+	body := httpRes.Body
 
 	var parsed struct {
 		Req struct {
@@ -184,7 +184,7 @@ func (q *QQMusicSource) Search(ctx context.Context, query Query) ([]model.Candid
 	}
 
 	trace.OK = true
-	trace.Detail = fmt.Sprintf("搜索 \"%s\" 命中 %d 条候选", kw, len(cands))
+	trace.Detail = appendRetryNote(fmt.Sprintf("搜索 \"%s\" 命中 %d 条候选", kw, len(cands)), httpRes.Retries)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	return cands, trace
 }
@@ -215,25 +215,15 @@ func (q *QQMusicSource) FetchByURL(ctx context.Context, rawURL string, track mod
 		},
 	}
 	rawBody, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(rawBody))
-	if err != nil {
-		trace.ErrorCode = "NETWORK_ERROR"
-		trace.Detail = err.Error()
-		return nil, trace
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Referer", "https://y.qq.com/")
-
-	resp, err := q.client.Do(req)
+	httpRes, err := q.doPost(ctx, rawBody)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
-	if err != nil {
-		code, msg := ClassifyHTTPError(0, err)
+	if err != nil || httpRes.StatusCode >= 400 {
+		code, msg := ClassifyHTTPError(httpRes.StatusCode, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
 		return nil, trace
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body := httpRes.Body
 
 	var parsed struct {
 		Songinfo struct {

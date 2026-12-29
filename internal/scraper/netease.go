@@ -4,52 +4,66 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
 )
 
 type NeteaseSource struct {
-	client  *http.Client
-	limiter *RateLimiter
+	client     *http.Client
+	limiter    *RateLimiter
+	maxRetries atomic.Int32
 }
 
 func NewNeteaseSource(client *http.Client) *NeteaseSource {
-	return &NeteaseSource{
+	n := &NeteaseSource{
 		client:  client,
-		limiter: NewRateLimiter(350 * time.Millisecond),
+		limiter: NewRateLimiter(450 * time.Millisecond),
 	}
+	n.maxRetries.Store(3)
+	return n
+}
+
+func (n *NeteaseSource) SetPacing(delay time.Duration, maxRetries int) {
+	n.limiter.SetInterval(delay)
+	n.maxRetries.Store(int32(maxRetries))
 }
 
 func (n *NeteaseSource) Name() string        { return "netease" }
 func (n *NeteaseSource) DisplayName() string { return "网易云音乐" }
 
-func (n *NeteaseSource) doGet(ctx context.Context, rawURL string) ([]byte, int, error) {
-	if err := n.limiter.Wait(ctx); err != nil {
-		return nil, 0, err
+func neteaseBodyRateLimitCheck(_ int, body []byte) (bool, string) {
+	var probe struct {
+		Code int `json:"code"`
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, 0, err
+	if err := json.Unmarshal(body, &probe); err == nil {
+		if probe.Code == 406 || probe.Code == 405 || probe.Code == -460 || probe.Code == 503 {
+			return true, fmt.Sprintf("网易云风控 code=%d", probe.Code)
+		}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-	req.Header.Set("Referer", "https://music.163.com/")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
+	return false, ""
+}
 
-	resp, err := n.client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return body, resp.StatusCode, err
+func (n *NeteaseSource) doGet(ctx context.Context, rawURL string) (HTTPResult, error) {
+	pol := DefaultRetryPolicy()
+	pol.MaxRetries = int(n.maxRetries.Load())
+	return DoWithRetry(ctx, n.client, n.limiter, n.DisplayName(), pol, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Referer", "https://music.163.com/")
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		return req, nil
+	}, neteaseBodyRateLimitCheck)
 }
 
 func (n *NeteaseSource) Search(ctx context.Context, q Query) ([]model.Candidate, model.SourceTrace) {
@@ -68,13 +82,14 @@ func (n *NeteaseSource) Search(ctx context.Context, q Query) ([]model.Candidate,
 	}
 
 	u := fmt.Sprintf("https://music.163.com/api/search/get/web?csrf_token=&type=1&offset=0&total=true&limit=8&s=%s", url.QueryEscape(kw))
-	body, status, err := n.doGet(ctx, u)
+	httpRes, err := n.doGet(ctx, u)
+	body, status := httpRes.Body, httpRes.StatusCode
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil || status >= 400 {
 		code, msg := ClassifyHTTPError(status, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
-		trace.RawLog = fmt.Sprintf("GET %s -> status=%d err=%v body=%.300s", u, status, err, string(body))
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
+		trace.RawLog = fmt.Sprintf("GET %s -> status=%d retries=%d err=%v body=%.300s", u, status, httpRes.Retries, err, string(body))
 		return nil, trace
 	}
 
@@ -103,9 +118,9 @@ func (n *NeteaseSource) Search(ctx context.Context, q Query) ([]model.Candidate,
 		trace.RawLog = err.Error()
 		return nil, trace
 	}
-	if parsed.Code == 406 || parsed.Code == 405 {
+	if parsed.Code == 406 || parsed.Code == 405 || parsed.Code == -460 {
 		trace.ErrorCode = "RATE_LIMIT"
-		trace.Detail = fmt.Sprintf("网易云触发风控 (code=%d)", parsed.Code)
+		trace.Detail = appendRetryNote(fmt.Sprintf("网易云触发风控 (code=%d)", parsed.Code), httpRes.Retries)
 		trace.RawLog = string(body)
 		return nil, trace
 	}
@@ -170,7 +185,7 @@ func (n *NeteaseSource) Search(ctx context.Context, q Query) ([]model.Candidate,
 	}
 
 	trace.OK = true
-	trace.Detail = fmt.Sprintf("搜索 \"%s\" 命中 %d 条候选", kw, len(cands))
+	trace.Detail = appendRetryNote(fmt.Sprintf("搜索 \"%s\" 命中 %d 条候选", kw, len(cands)), httpRes.Retries)
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	return cands, trace
 }
@@ -188,10 +203,11 @@ func (n *NeteaseSource) fetchSongDetails(ctx context.Context, ids []string) map[
 		return out
 	}
 	u := fmt.Sprintf("https://music.163.com/api/song/detail/?ids=[%s]", strings.Join(ids, ","))
-	body, status, err := n.doGet(ctx, u)
-	if err != nil || status >= 400 {
+	httpRes, err := n.doGet(ctx, u)
+	if err != nil || httpRes.StatusCode >= 400 {
 		return out
 	}
+	body := httpRes.Body
 	var resp struct {
 		Songs []struct {
 			ID    int64  `json:"id"`
@@ -242,12 +258,13 @@ func (n *NeteaseSource) FetchLyrics(ctx context.Context, q Query, chosen *model.
 	}
 
 	u := fmt.Sprintf("https://music.163.com/api/song/lyric?os=pc&id=%s&lv=-1&kv=-1&tv=-1", url.QueryEscape(songID))
-	body, status, err := n.doGet(ctx, u)
+	httpRes, err := n.doGet(ctx, u)
+	body, status := httpRes.Body, httpRes.StatusCode
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil || status >= 400 {
 		code, msg := ClassifyHTTPError(status, err)
 		trace.ErrorCode = code
-		trace.Detail = msg
+		trace.Detail = appendRetryNote(msg, httpRes.Retries)
 		return "", trace
 	}
 	var resp struct {
@@ -297,12 +314,13 @@ func (n *NeteaseSource) FetchByURL(ctx context.Context, rawURL string, track mod
 	if m := reNeteaseSongURL.FindStringSubmatch(rawURL); len(m) == 2 {
 		songID := m[1]
 		u := fmt.Sprintf("https://music.163.com/api/song/detail/?ids=[%s]", songID)
-		body, status, err := n.doGet(ctx, u)
+		httpRes, err := n.doGet(ctx, u)
+		body, status := httpRes.Body, httpRes.StatusCode
 		trace.ElapsedMs = time.Since(start).Milliseconds()
 		if err != nil || status >= 400 {
 			code, msg := ClassifyHTTPError(status, err)
 			trace.ErrorCode = code
-			trace.Detail = msg
+			trace.Detail = appendRetryNote(msg, httpRes.Retries)
 			return nil, trace
 		}
 		var resp struct {
@@ -364,12 +382,13 @@ func (n *NeteaseSource) FetchByURL(ctx context.Context, rawURL string, track mod
 	if m := reNeteaseAlbumURL.FindStringSubmatch(rawURL); len(m) == 2 {
 		albumID := m[1]
 		u := fmt.Sprintf("https://music.163.com/api/album/%s", albumID)
-		body, status, err := n.doGet(ctx, u)
+		httpRes, err := n.doGet(ctx, u)
+		body, status := httpRes.Body, httpRes.StatusCode
 		trace.ElapsedMs = time.Since(start).Milliseconds()
 		if err != nil || status >= 400 {
 			code, msg := ClassifyHTTPError(status, err)
 			trace.ErrorCode = code
-			trace.Detail = msg
+			trace.Detail = appendRetryNote(msg, httpRes.Retries)
 			return nil, trace
 		}
 		var resp struct {

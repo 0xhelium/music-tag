@@ -154,6 +154,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ track_ids, sources, title }),
     }),
+  startAIReview: (track_ids?: string[], min_confidence?: number) =>
+    request<BatchJob>('/api/jobs/ai-review', {
+      method: 'POST',
+      body: JSON.stringify({ track_ids: track_ids || [], min_confidence: min_confidence || 70 }),
+    }),
+  reviewBatchAccept: (track_ids?: string[], min_confidence?: number) =>
+    request<{ accepted_count: number; skipped_count: number }>('/api/review/batch-accept', {
+      method: 'POST',
+      body: JSON.stringify({ track_ids: track_ids || [], min_confidence: min_confidence || 0 }),
+    }),
+  reviewBatchDismiss: (track_ids?: string[]) =>
+    request<{ dismissed_count: number }>('/api/review/batch-dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ track_ids: track_ids || [] }),
+    }),
   pauseJob: (id: string) => request<BatchJob>(`/api/jobs/${id}/pause`, { method: 'POST' }),
   resumeJob: (id: string) => request<BatchJob>(`/api/jobs/${id}/resume`, { method: 'POST' }),
   cancelJob: (id: string) => request<BatchJob>(`/api/jobs/${id}/cancel`, { method: 'POST' }),

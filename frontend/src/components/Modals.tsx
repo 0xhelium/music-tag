@@ -737,6 +737,52 @@ export function SettingsModal({
             </label>
           </div>
 
+          <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950/50 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">并发控制与防限流重试</span>
+              <span className="text-[10px] text-zinc-500">遇到 429/风控/5xx 自动指数退避并降速重试</span>
+            </div>
+            <div className="grid grid-cols-3 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-400">刮削并发数 (1~8)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={cfg.scrape_concurrency ?? 2}
+                  onChange={(e) => setCfg({ ...cfg, scrape_concurrency: Math.max(1, Math.min(8, Number(e.target.value) || 1)) })}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-400">请求间隔 (ms)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  step={100}
+                  value={cfg.scrape_delay_ms ?? 600}
+                  onChange={(e) => setCfg({ ...cfg, scrape_delay_ms: Math.max(0, Math.min(10000, Number(e.target.value) || 0)) })}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-400">限流重试次数 (0~6)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={6}
+                  value={cfg.scrape_max_retries ?? 3}
+                  onChange={(e) => setCfg({ ...cfg, scrape_max_retries: Math.max(0, Math.min(6, Number(e.target.value) || 0)) })}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 tabular-nums"
+                />
+              </label>
+            </div>
+            <p className="text-[11px] text-zinc-500 leading-relaxed">
+              建议日常使用并发 <span className="text-zinc-300">1~2</span>、间隔 <span className="text-zinc-300">600~1000ms</span>；若频繁触发网易云或 Apple 限流，可调低并发至 1 并适当加大间隔。
+            </p>
+          </div>
+
           <div className="grid grid-cols-2 gap-3 items-center">
             <label className="space-y-1">
               <span className="text-zinc-400">歌词写入模式</span>

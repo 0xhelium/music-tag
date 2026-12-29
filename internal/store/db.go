@@ -244,6 +244,21 @@ func (s *Store) GetSettings() (model.AppSettings, error) {
 	if def.AutoStageThresh <= 0 {
 		def.AutoStageThresh = 85
 	}
+	if def.ScrapeConcurrency <= 0 {
+		def.ScrapeConcurrency = 2
+	} else if def.ScrapeConcurrency > 8 {
+		def.ScrapeConcurrency = 8
+	}
+	if def.ScrapeDelayMs < 0 {
+		def.ScrapeDelayMs = 0
+	} else if def.ScrapeDelayMs > 10000 {
+		def.ScrapeDelayMs = 10000
+	}
+	if def.ScrapeMaxRetries < 0 {
+		def.ScrapeMaxRetries = 0
+	} else if def.ScrapeMaxRetries > 6 {
+		def.ScrapeMaxRetries = 6
+	}
 	return def, nil
 }
 
