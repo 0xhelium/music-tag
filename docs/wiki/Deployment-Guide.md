@@ -33,12 +33,12 @@ Windows 可执行文件建议输出为 `.\bin\tagflow.exe`。
 
 ## 二、NAS Docker Compose 部署
 
-适用于群晖（Synology）、Unraid、TrueNAS、飞牛 fnOS、极空间及任意 Linux 服务器。
+适用于群晖（Synology）、Unraid、TrueNAS、飞牛 fnOS、极空间及任意 `amd64` / `arm64` Linux 服务器。
 
 ```yaml
 services:
   tagflow:
-    build: .
+    image: 0xhelium/music-tag:latest
     container_name: tagflow
     restart: unless-stopped
     ports:
@@ -60,6 +60,12 @@ services:
     volumes:
       - ./data:/data
       - /volume1/music:/music
+```
+
+启动或更新镜像：
+
+```bash
+docker compose pull && docker compose up -d
 ```
 
 ### 关于 `PUID` / `PGID`

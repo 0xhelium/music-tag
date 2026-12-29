@@ -25,19 +25,14 @@
 
 ## 快速开始
 
-### 方式一：NAS Docker Compose 部署（推荐）
+### 方式一：NAS Docker Compose 部署（推荐，支持 `amd64` + `arm64`）
 
-```bash
-git clone https://github.com/0xhelium/music-tag.git
-cd music-tag
-```
-
-编辑 `docker-compose.yml`，将 `/path/to/your/music` 改为你的 NAS 音乐目录：
+直接创建 `docker-compose.yml`（将 `/path/to/your/music` 改为你的 NAS 音乐目录）：
 
 ```yaml
 services:
   tagflow:
-    build: .
+    image: 0xhelium/music-tag:latest
     container_name: tagflow
     restart: unless-stopped
     ports:
@@ -61,8 +56,10 @@ services:
 启动服务：
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
+
+> 如需自行修改源码本地构建镜像，将 `image:` 替换为 `build: .` 后执行 `docker compose up -d --build` 即可。
 
 浏览器访问 `http://<NAS-IP>:8787` 即可初始化管理员账号并开始使用。
 

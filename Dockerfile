@@ -1,21 +1,23 @@
-# Stage 1: Build React + TypeScript WebUI
-FROM node:22-alpine AS web-builder
+# Stage 1: Build React + TypeScript WebUI (runs natively on build host)
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/frontend
-RUN corepack enable
+RUN npm install -g pnpm@10
 COPY frontend/package.json frontend/pnpm-lock.yaml* ./
 RUN pnpm install --frozen-lockfile || pnpm install
 COPY frontend/ ./
 RUN pnpm run build
 
-# Stage 2: Build pure-Go static binary (CGO_ENABLED=0, embedded WebUI + TagLib WASM + SQLite)
-FROM golang:1.26-alpine AS go-builder
+# Stage 2: Build pure-Go static binary (CGO_ENABLED=0, cross-compiled natively)
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=web-builder /src/internal/webui/dist ./internal/webui/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/tagflow ./cmd/tagflow
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/tagflow ./cmd/tagflow
 
 # Stage 3: Minimal NAS-friendly runtime image with PUID/PGID support
 FROM alpine:3.21
@@ -23,7 +25,7 @@ RUN apk add --no-cache ca-certificates tzdata su-exec
 WORKDIR /app
 COPY --from=go-builder /out/tagflow /usr/local/bin/tagflow
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh && chmod +x /usr/local/bin/docker-entrypoint.sh
 
 ENV TAGFLOW_ADDR=":8787" \
     TAGFLOW_DATA_DIR="/data" \

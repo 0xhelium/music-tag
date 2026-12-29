@@ -1,6 +1,8 @@
 services:
   tagflow:
-    build: .
+    image: 0xhelium/music-tag:latest
+    # 如需从源码本地构建，可注释上面的 image 并取消注释下面一行
+    # build: .
     container_name: tagflow
     restart: unless-stopped
     ports:
