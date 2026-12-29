@@ -270,6 +270,7 @@ type AppSettings struct {
 	ScrapeConcurrency   int      `json:"scrape_concurrency"` // default 2 (1..8)
 	ScrapeDelayMs       int      `json:"scrape_delay_ms"`    // default 600ms per-source pacing
 	ScrapeMaxRetries    int      `json:"scrape_max_retries"` // default 3 (0..6) on rate-limit/5xx
+	AutoSimplified      bool     `json:"auto_simplified"`    // convert Traditional Chinese to Simplified Chinese
 	LyricsMode          string   `json:"lyrics_mode"`        // embedded | sidecar | both
 	WriteLrcTrans       bool     `json:"write_lrc_trans"`    // merge translated lyrics
 	RenameTemplate      string   `json:"rename_template"`    // e.g. "{artist} - {title}"
@@ -289,12 +290,13 @@ type AppSettings struct {
 
 func DefaultSettings() AppSettings {
 	return AppSettings{
-		SourcesOrder:      []string{"netease", "itunes", "musicbrainz", "qqmusic", "lrclib"},
+		SourcesOrder:      []string{"netease", "kugou", "migu", "qqmusic", "itunes", "deezer", "musicbrainz", "lrclib"},
 		AutoStageThresh:   85,
 		MinCoverSize:      600,
 		ScrapeConcurrency: 2,
 		ScrapeDelayMs:     600,
 		ScrapeMaxRetries:  3,
+		AutoSimplified:    true,
 		LyricsMode:        "embedded",
 		WriteLrcTrans:     true,
 		RenameTemplate:    "{track} - {title}",

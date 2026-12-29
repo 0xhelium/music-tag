@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -139,9 +140,11 @@ func (m *MusicBrainzSource) Search(ctx context.Context, q Query) ([]model.Candid
 		}
 		artistStr := strings.Join(arts, " / ")
 
-		// Prefer original official Album release over Compilations
+		// Prefer earliest original Official Album release over Compilations or newer remasters/reissues
 		bestIdx := -1
 		bestScore := -1000
+		bestYear := 9999
+		curYear := time.Now().Year()
 		for i, rel := range rec.Releases {
 			sc := 0
 			if strings.EqualFold(rel.Status, "Official") {
@@ -152,18 +155,26 @@ func (m *MusicBrainzSource) Search(ctx context.Context, q Query) ([]model.Candid
 			}
 			isComp := false
 			for _, st := range rel.ReleaseGroup.SecondaryTypes {
-				if strings.EqualFold(st, "Compilation") {
+				if strings.EqualFold(st, "Compilation") || strings.EqualFold(st, "Remix") || strings.EqualFold(st, "Live") {
 					isComp = true
 				}
 			}
 			if isComp {
 				sc -= 25
 			}
+			relYear := 9999
 			if len(rel.Date) >= 4 {
-				sc += 5
+				if y, err := strconv.Atoi(rel.Date[:4]); err == nil && y >= 1900 && y <= curYear+1 {
+					relYear = y
+					sc += 5
+					if y > curYear {
+						sc -= 10
+					}
+				}
 			}
-			if sc > bestScore {
+			if sc > bestScore || (sc == bestScore && relYear < bestYear) {
 				bestScore = sc
+				bestYear = relYear
 				bestIdx = i
 			}
 		}

@@ -40,7 +40,10 @@ type Engine struct {
 	httpClient  *http.Client
 	sources     map[string]Source
 	netease     *NeteaseSource
+	kugou       *KugouSource
+	migu        *MiguSource
 	itunes      *ITunesSource
+	deezer      *DeezerSource
 	mb          *MusicBrainzSource
 	qq          *QQMusicSource
 	lrclib      *LRCLIBSource
@@ -61,7 +64,10 @@ func (e *Engine) Configure(proxyURL string) {
 	}
 	client := NewHTTPClient(proxyURL, 12*time.Second)
 	netease := NewNeteaseSource(client)
+	kugou := NewKugouSource(client)
+	migu := NewMiguSource(client)
 	itunes := NewITunesSource(client)
+	deezer := NewDeezerSource(client)
 	mb := NewMusicBrainzSource(client)
 	qq := NewQQMusicSource(client)
 	lrclib := NewLRCLIBSource(client)
@@ -69,15 +75,21 @@ func (e *Engine) Configure(proxyURL string) {
 	e.httpClient = client
 	e.proxyURL = proxyURL
 	e.netease = netease
+	e.kugou = kugou
+	e.migu = migu
 	e.itunes = itunes
+	e.deezer = deezer
 	e.mb = mb
 	e.qq = qq
 	e.lrclib = lrclib
 	e.sources = map[string]Source{
 		"netease":     netease,
-		"itunes":      itunes,
-		"musicbrainz": mb,
+		"kugou":       kugou,
+		"migu":        migu,
 		"qqmusic":     qq,
+		"itunes":      itunes,
+		"deezer":      deezer,
+		"musicbrainz": mb,
 	}
 }
 
@@ -96,8 +108,17 @@ func (e *Engine) ApplySettings(settings model.AppSettings) {
 	if e.netease != nil {
 		e.netease.SetPacing(delay, retries)
 	}
+	if e.kugou != nil {
+		e.kugou.SetPacing(delay, retries)
+	}
+	if e.migu != nil {
+		e.migu.SetPacing(delay, retries)
+	}
 	if e.itunes != nil {
 		e.itunes.SetPacing(delay, retries)
+	}
+	if e.deezer != nil {
+		e.deezer.SetPacing(delay, retries)
 	}
 	if e.mb != nil {
 		e.mb.SetPacing(delay, retries)
@@ -115,30 +136,55 @@ func (e *Engine) FetchLyricsForCandidate(ctx context.Context, track model.Track,
 	e.ApplySettings(settings)
 	e.mu.RLock()
 	netease := e.netease
+	kugou := e.kugou
+	migu := e.migu
 	lrclib := e.lrclib
 	e.mu.RUnlock()
 
 	q := ParseQueryFromTrack(track)
 	var traces []model.SourceTrace
+	var found string
+
 	if netease != nil {
 		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		lrc, lTrace := netease.FetchLyrics(lCtx, q, cand, settings.WriteLrcTrans)
 		cancel()
 		traces = append(traces, lTrace)
 		if lrc != "" {
-			return lrc, traces
+			found = lrc
 		}
 	}
-	if lrclib != nil {
+	if found == "" && kugou != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		lrc, lTrace := kugou.FetchLyrics(lCtx, q, cand, false)
+		cancel()
+		traces = append(traces, lTrace)
+		if lrc != "" {
+			found = lrc
+		}
+	}
+	if found == "" && migu != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		lrc, lTrace := migu.FetchLyrics(lCtx, q, cand, false)
+		cancel()
+		traces = append(traces, lTrace)
+		if lrc != "" {
+			found = lrc
+		}
+	}
+	if found == "" && lrclib != nil {
 		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, cand, false)
 		cancel()
 		traces = append(traces, lTrace)
 		if lrc != "" {
-			return lrc, traces
+			found = lrc
 		}
 	}
-	return "", traces
+	if found != "" && settings.AutoSimplified {
+		found = ConvertLyricsToSimplified(found)
+	}
+	return found, traces
 }
 
 func makeFieldSet(fields []string) map[string]bool {
@@ -174,6 +220,8 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	e.mu.RLock()
 	sourcesMap := e.sources
 	netease := e.netease
+	kugou := e.kugou
+	migu := e.migu
 	lrclib := e.lrclib
 	e.mu.RUnlock()
 
@@ -205,6 +253,26 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 				lrcSource = "网易云歌词"
 			}
 		}
+		if lyrics == "" && kugou != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := kugou.FetchLyrics(lCtx, q, nil, false)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+				lrcSource = "酷狗歌词"
+			}
+		}
+		if lyrics == "" && migu != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := migu.FetchLyrics(lCtx, q, nil, false)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+				lrcSource = "咪咕歌词"
+			}
+		}
 		if lyrics == "" && lrclib != nil {
 			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
 			lrc, lTrace := lrclib.FetchLyrics(lCtx, q, nil, false)
@@ -219,11 +287,14 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 			return ScrapeOutcome{
 				Status:       "failed",
 				ErrorCode:    "NO_MATCH",
-				ErrorMessage: "未从网易云或 LRCLIB 找到匹配歌词",
+				ErrorMessage: "未从网易云、酷狗、咪咕或 LRCLIB 找到匹配歌词",
 				RawLog:       collectRawLogs(traces),
 				Traces:       traces,
 				Candidates:   []model.Candidate{},
 			}
+		}
+		if settings.AutoSimplified {
+			lyrics = ConvertLyricsToSimplified(lyrics)
 		}
 		best := model.Candidate{
 			ID:         "lyrics:" + track.ID,
@@ -258,7 +329,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		order = settings.SourcesOrder
 	}
 	if len(order) == 0 {
-		order = []string{"netease", "itunes", "musicbrainz", "qqmusic", "lrclib"}
+		order = model.DefaultSettings().SourcesOrder
 	}
 
 	// Filter to metadata search sources
@@ -318,6 +389,9 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		}
 
 		for i := range cands {
+			if settings.AutoSimplified {
+				NormalizeCandidateSimplified(&cands[i])
+			}
 			cands[i].Confidence = scoreCandidate(q, cands[i])
 			cands[i].MatchNotes = buildMatchNotes(q, cands[i])
 			if isMismatch {
@@ -336,6 +410,9 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 				fTr.Source = src.DisplayName() + " (文件名线索)"
 				traces = append(traces, fTr)
 				for i := range fCands {
+					if settings.AutoSimplified {
+						NormalizeCandidateSimplified(&fCands[i])
+					}
 					fCands[i].Confidence = scoreCandidate(fq, fCands[i])
 					fCands[i].MatchNotes = "文件名线索 · " + buildMatchNotes(fq, fCands[i])
 					allCands = append(allCands, fCands[i])
@@ -420,7 +497,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	emit("字段级融合（高分封面与发行信息）")
 	fused := fuseFields(best, allCands)
 
-	// Fetch lyrics only when lyrics field is requested
+	// Fetch lyrics only when lyrics field is requested (Netease -> Kugou -> Migu -> LRCLIB)
 	var lyrics string
 	if wantField(fieldSet, "lyrics") {
 		emit("拉取同步 LRC 歌词")
@@ -428,6 +505,24 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		if netease != nil {
 			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
 			lrc, lTrace := netease.FetchLyrics(lCtx, q, &fused, settings.WriteLrcTrans)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+			}
+		}
+		if lyrics == "" && kugou != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := kugou.FetchLyrics(lCtx, q, &fused, false)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+			}
+		}
+		if lyrics == "" && migu != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := migu.FetchLyrics(lCtx, q, &fused, false)
 			cancel()
 			traces = append(traces, lTrace)
 			if lrc != "" {
@@ -444,6 +539,9 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 			}
 		}
 		if lyrics != "" {
+			if settings.AutoSimplified {
+				lyrics = ConvertLyricsToSimplified(lyrics)
+			}
 			fused.Tags.Lyrics = lyrics
 			deduped[0].Tags.Lyrics = lyrics
 		}
@@ -537,6 +635,8 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 	e.mu.RLock()
 	sourcesMap := e.sources
 	netease := e.netease
+	kugou := e.kugou
+	migu := e.migu
 	lrclib := e.lrclib
 	e.mu.RUnlock()
 
@@ -552,7 +652,7 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 		return ScrapeOutcome{
 			Status:       "failed",
 			ErrorCode:    "UNSUPPORTED_URL",
-			ErrorMessage: "暂不支持该链接格式。支持：网易云音乐 (music.163.com 单曲/专辑)、QQ音乐 (y.qq.com)、Apple Music (music.apple.com)、MusicBrainz (musicbrainz.org/release)",
+			ErrorMessage: "暂不支持该链接格式。支持：网易云音乐 (music.163.com 单曲/专辑)、QQ音乐 (y.qq.com)、Apple Music (music.apple.com)、Deezer (deezer.com)、MusicBrainz (musicbrainz.org/release)",
 			Traces: []model.SourceTrace{{
 				Source:    "URL 解析器",
 				OK:        false,
@@ -573,6 +673,11 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 			Traces:       traces,
 		}
 	}
+	if settings.AutoSimplified {
+		for i := range cands {
+			NormalizeCandidateSimplified(&cands[i])
+		}
+	}
 
 	best := cands[0]
 	q := ParseQueryFromTrack(track)
@@ -587,6 +692,24 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 			best.Tags.Lyrics = lrc
 		}
 	}
+	if best.Tags.Lyrics == "" && kugou != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		lrc, lTrace := kugou.FetchLyrics(lCtx, q, &best, false)
+		cancel()
+		traces = append(traces, lTrace)
+		if lrc != "" {
+			best.Tags.Lyrics = lrc
+		}
+	}
+	if best.Tags.Lyrics == "" && migu != nil {
+		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		lrc, lTrace := migu.FetchLyrics(lCtx, q, &best, false)
+		cancel()
+		traces = append(traces, lTrace)
+		if lrc != "" {
+			best.Tags.Lyrics = lrc
+		}
+	}
 	if best.Tags.Lyrics == "" && lrclib != nil {
 		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
 		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, &best, false)
@@ -595,6 +718,9 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 		if lrc != "" {
 			best.Tags.Lyrics = lrc
 		}
+	}
+	if best.Tags.Lyrics != "" && settings.AutoSimplified {
+		best.Tags.Lyrics = ConvertLyricsToSimplified(best.Tags.Lyrics)
 	}
 
 	var coverBytes []byte
@@ -841,11 +967,15 @@ func fuseFields(best model.Candidate, all []model.Candidate) model.Candidate {
 		if TextSimilarity(best.Tags.Title, c.Tags.Title) < 0.75 {
 			continue
 		}
-		// Prefer Apple Music 1200x1200 cover
+		// Prefer Apple Music 1200x1200, Kugou 1080x1080, or Deezer 1000x1000 HD covers
 		if c.Source == "Apple Music" && c.CoverURL != "" && best.Source != "Apple Music" {
 			fused.CoverURL = c.CoverURL
 			fused.Tags.CoverURL = c.CoverURL
 			addSrc("Apple封面")
+		} else if (c.Source == "酷狗音乐" || c.Source == "Deezer") && c.CoverURL != "" && fused.CoverURL == "" {
+			fused.CoverURL = c.CoverURL
+			fused.Tags.CoverURL = c.CoverURL
+			addSrc(c.Source)
 		} else if fused.CoverURL == "" && c.CoverURL != "" {
 			fused.CoverURL = c.CoverURL
 			fused.Tags.CoverURL = c.CoverURL
@@ -901,7 +1031,7 @@ func hasUltraMatch(cands []model.Candidate) bool {
 
 func hasHighResCover(cands []model.Candidate) bool {
 	for _, c := range cands {
-		if c.Source == "Apple Music" && c.CoverURL != "" && c.Confidence >= 85 {
+		if (c.Source == "Apple Music" || c.Source == "酷狗音乐" || c.Source == "Deezer") && c.CoverURL != "" && c.Confidence >= 85 {
 			return true
 		}
 	}

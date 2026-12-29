@@ -579,11 +579,14 @@ export function UndoHistoryModal({
 }
 
 const SOURCE_LABELS: Record<string, string> = {
-  netease: '网易云音乐 (华语/双语歌词主力)',
-  itunes: 'Apple Music / iTunes (全球 + 1200px 封面)',
-  musicbrainz: 'MusicBrainz (原版专辑/年份权威)',
+  netease: '网易云音乐 (华语主力 + 原文/翻译双语歌词)',
+  kugou: '酷狗音乐 (华语全曲库 + 1080px 封面 + 官方 LRC)',
+  migu: '咪咕音乐 (周杰伦/华语版权补充 + 直链 LRC)',
   qqmusic: 'QQ音乐 (华语补充)',
-  lrclib: 'LRCLIB (开源同步歌词)',
+  itunes: 'Apple Music / iTunes (全球 + 1200px 高清封面)',
+  deezer: 'Deezer (欧美/日韩/国际 + 1000px 封面)',
+  musicbrainz: 'MusicBrainz (原版专辑/最早发行年份权威)',
+  lrclib: 'LRCLIB (开源同步歌词兜底)',
 };
 
 export function SettingsModal({
@@ -696,7 +699,16 @@ export function SettingsModal({
           </div>
 
           <div className="space-y-2">
-            <div className="font-medium text-zinc-200">启用的多源融合数据源</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-medium text-zinc-200">启用的多源融合数据源</div>
+              <button
+                type="button"
+                onClick={() => setCfg({ ...cfg, sources_order: Object.keys(SOURCE_LABELS) })}
+                className="text-[11px] text-indigo-400 hover:underline cursor-pointer"
+              >
+                全部启用 ({Object.keys(SOURCE_LABELS).length} 源)
+              </button>
+            </div>
             <div className="space-y-1.5">
               {Object.entries(SOURCE_LABELS).map(([k, label]) => (
                 <label key={k} className="flex items-center gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-800 cursor-pointer">
@@ -710,6 +722,15 @@ export function SettingsModal({
                 </label>
               ))}
             </div>
+            <label className="flex items-center gap-2 pt-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cfg.auto_simplified ?? true}
+                onChange={(e) => setCfg({ ...cfg, auto_simplified: e.target.checked })}
+                className="accent-indigo-500"
+              />
+              <span className="text-zinc-200">自动将刮削结果中的繁体中文转为简体中文（自动跳过日文曲目）</span>
+            </label>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

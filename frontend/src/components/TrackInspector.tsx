@@ -532,10 +532,10 @@ export function TrackInspector({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => onScrapeSingle(track.id, ['itunes', 'musicbrainz', 'qqmusic'])}
+              onClick={() => onScrapeSingle(track.id, ['kugou', 'migu', 'qqmusic', 'itunes', 'deezer', 'musicbrainz'])}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 border border-rose-500/40 hover:bg-zinc-800 text-rose-100 cursor-pointer"
             >
-              <RefreshCw className="w-3 h-3" /> 切换备用源重试 (Apple / MB / QQ)
+              <RefreshCw className="w-3 h-3" /> 切换备用源重试 (酷狗/咪咕/QQ/Apple/Deezer)
             </button>
             <button
               type="button"
@@ -681,7 +681,7 @@ export function TrackInspector({
             type="url"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="贴入网易云 / QQ音乐 / Apple Music / MusicBrainz 专辑或单曲链接..."
+            placeholder="贴入网易云 / QQ音乐 / Apple Music / Deezer / MusicBrainz 专辑或单曲链接..."
             className="flex-1 min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
           />
           <button

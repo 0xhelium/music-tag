@@ -184,6 +184,7 @@ export interface AppSettings {
   scrape_concurrency: number;
   scrape_delay_ms: number;
   scrape_max_retries: number;
+  auto_simplified: boolean;
   lyrics_mode: 'embedded' | 'sidecar' | 'both';
   write_lrc_trans: boolean;
   rename_template: string;
