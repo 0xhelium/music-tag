@@ -22,9 +22,9 @@ type MiguSource struct {
 func NewMiguSource(client *http.Client) *MiguSource {
 	m := &MiguSource{
 		client:  client,
-		limiter: NewRateLimiter(450 * time.Millisecond),
+		limiter: NewRateLimiter(150 * time.Millisecond),
 	}
-	m.maxRetries.Store(3)
+	m.maxRetries.Store(2)
 	return m
 }
 

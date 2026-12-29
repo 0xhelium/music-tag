@@ -578,15 +578,15 @@ export function UndoHistoryModal({
   );
 }
 
-const SOURCE_LABELS: Record<string, string> = {
-  netease: '网易云音乐 (华语主力 + 原文/翻译双语歌词)',
-  kugou: '酷狗音乐 (华语全曲库 + 1080px 封面 + 官方 LRC)',
-  migu: '咪咕音乐 (周杰伦/华语版权补充 + 直链 LRC)',
-  qqmusic: 'QQ音乐 (华语补充)',
-  itunes: 'Apple Music / iTunes (全球 + 1200px 高清封面)',
-  deezer: 'Deezer (欧美/日韩/国际 + 1000px 封面)',
-  musicbrainz: 'MusicBrainz (原版专辑/最早发行年份权威)',
-  lrclib: 'LRCLIB (开源同步歌词兜底)',
+const SOURCE_LABELS: Record<string, { label: string; region: 'cn' | 'global' }> = {
+  netease: { label: '网易云音乐 (华语主力 + 原文/翻译双语歌词)', region: 'cn' },
+  kugou: { label: '酷狗音乐 (华语全曲库 + 1080px 封面 + 官方 LRC)', region: 'cn' },
+  migu: { label: '咪咕音乐 (周杰伦/华语版权补充 + 直链 LRC)', region: 'cn' },
+  qqmusic: { label: 'QQ音乐 (华语补充)', region: 'cn' },
+  itunes: { label: 'Apple Music / iTunes (全球 + 1200px 高清封面)', region: 'global' },
+  deezer: { label: 'Deezer (欧美/日韩/国际 + 1000px 封面)', region: 'global' },
+  musicbrainz: { label: 'MusicBrainz (原版专辑/最早发行年份权威)', region: 'global' },
+  lrclib: { label: 'LRCLIB (开源同步歌词兜底)', region: 'global' },
 };
 
 export function SettingsModal({
@@ -699,26 +699,63 @@ export function SettingsModal({
           </div>
 
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-medium text-zinc-200">启用的多源融合数据源</div>
-              <button
-                type="button"
-                onClick={() => setCfg({ ...cfg, sources_order: Object.keys(SOURCE_LABELS) })}
-                className="text-[11px] text-indigo-400 hover:underline cursor-pointer"
-              >
-                全部启用 ({Object.keys(SOURCE_LABELS).length} 源)
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCfg({
+                      ...cfg,
+                      sources_order: ['netease', 'kugou', 'migu', 'itunes'],
+                      scrape_concurrency: 4,
+                      scrape_delay_ms: 250,
+                      scrape_max_retries: 2,
+                    })
+                  }
+                  className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[11px] font-medium cursor-pointer"
+                  title="仅启用国内快源 + Apple 高清封面，并将并发调整为 4、间隔 250ms"
+                >
+                  极速华语 (推荐)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCfg({
+                      ...cfg,
+                      sources_order: Object.keys(SOURCE_LABELS),
+                      scrape_concurrency: 3,
+                      scrape_delay_ms: 350,
+                      scrape_max_retries: 2,
+                    })
+                  }
+                  className="text-[11px] text-indigo-400 hover:underline cursor-pointer"
+                >
+                  全源均衡 ({Object.keys(SOURCE_LABELS).length} 源)
+                </button>
+              </div>
             </div>
             <div className="space-y-1.5">
-              {Object.entries(SOURCE_LABELS).map(([k, label]) => (
-                <label key={k} className="flex items-center gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={cfg.sources_order.includes(k)}
-                    onChange={() => toggleSource(k)}
-                    className="accent-indigo-500"
-                  />
-                  <span className="text-zinc-200">{label}</span>
+              {Object.entries(SOURCE_LABELS).map(([k, meta]) => (
+                <label key={k} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-800 cursor-pointer">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={cfg.sources_order.includes(k)}
+                      onChange={() => toggleSource(k)}
+                      className="accent-indigo-500 shrink-0"
+                    />
+                    <span className="text-zinc-200 truncate">{meta.label}</span>
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                      meta.region === 'cn'
+                        ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20'
+                        : 'bg-amber-500/10 text-amber-300 border border-amber-500/20'
+                    }`}
+                  >
+                    {meta.region === 'cn' ? '国内快源' : '海外源'}
+                  </span>
                 </label>
               ))}
             </div>
@@ -800,7 +837,7 @@ export function SettingsModal({
               </label>
             </div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              建议日常使用并发 <span className="text-zinc-300">1~2</span>、间隔 <span className="text-zinc-300">600~1000ms</span>；若频繁触发网易云或 Apple 限流，可调低并发至 1 并适当加大间隔。
+              引擎已启用<span className="text-zinc-300">多源分批并发 + 封面内存缓存 + 慢源自动熔断</span>（单源连续超时 3 次将自动冷却 2 分钟跳过）。推荐并发 <span className="text-zinc-300">3~5</span>、间隔 <span className="text-zinc-300">200~400ms</span>；若直连海外源较慢，可点上方「极速华语」预设。
             </p>
           </div>
 

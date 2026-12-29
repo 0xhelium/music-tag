@@ -121,9 +121,9 @@ type RetryPolicy struct {
 
 func DefaultRetryPolicy() RetryPolicy {
 	return RetryPolicy{
-		MaxRetries:  3,
-		BaseBackoff: 1500 * time.Millisecond,
-		MaxBackoff:  12 * time.Second,
+		MaxRetries:  2,
+		BaseBackoff: 1000 * time.Millisecond,
+		MaxBackoff:  10 * time.Second,
 	}
 }
 
@@ -318,10 +318,12 @@ func appendRetryNote(detail string, retries int) string {
 
 func NewHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 6 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   6 * time.Second,
+		DialContext:           (&net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   4 * time.Second,
 		ResponseHeaderTimeout: timeout,
-		MaxIdleConnsPerHost:   10,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   24,
+		IdleConnTimeout:       60 * time.Second,
 	}
 	if strings.TrimSpace(proxyURL) != "" {
 		if u, err := url.Parse(strings.TrimSpace(proxyURL)); err == nil {

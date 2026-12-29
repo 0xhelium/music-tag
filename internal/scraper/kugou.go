@@ -23,9 +23,9 @@ type KugouSource struct {
 func NewKugouSource(client *http.Client) *KugouSource {
 	k := &KugouSource{
 		client:  client,
-		limiter: NewRateLimiter(450 * time.Millisecond),
+		limiter: NewRateLimiter(150 * time.Millisecond),
 	}
-	k.maxRetries.Store(3)
+	k.maxRetries.Store(2)
 	return k
 }
 

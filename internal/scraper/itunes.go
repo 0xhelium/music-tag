@@ -24,9 +24,9 @@ type ITunesSource struct {
 func NewITunesSource(client *http.Client) *ITunesSource {
 	it := &ITunesSource{
 		client:  client,
-		limiter: NewRateLimiter(500 * time.Millisecond),
+		limiter: NewRateLimiter(200 * time.Millisecond),
 	}
-	it.maxRetries.Store(3)
+	it.maxRetries.Store(2)
 	return it
 }
 

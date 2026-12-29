@@ -47,11 +47,16 @@ type Engine struct {
 	mb          *MusicBrainzSource
 	qq          *QQMusicSource
 	lrclib      *LRCLIBSource
+	breaker     *sourceBreaker
+	covers      *coverCache
 	proxyURL    string
 }
 
 func NewEngine(proxyURL string) *Engine {
-	e := &Engine{}
+	e := &Engine{
+		breaker: newSourceBreaker(3, 2*time.Minute),
+		covers:  newCoverCache(256, 64<<20, 30*time.Minute),
+	}
 	e.Configure(proxyURL)
 	return e
 }
@@ -59,10 +64,18 @@ func NewEngine(proxyURL string) *Engine {
 func (e *Engine) Configure(proxyURL string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.breaker == nil {
+		e.breaker = newSourceBreaker(3, 2*time.Minute)
+	}
+	if e.covers == nil {
+		e.covers = newCoverCache(256, 64<<20, 30*time.Minute)
+	}
 	if e.httpClient != nil && e.proxyURL == proxyURL {
 		return
 	}
-	client := NewHTTPClient(proxyURL, 12*time.Second)
+	// Reset circuit breakers when proxy configuration changes so previously unreachable sources recover immediately
+	e.breaker.Reset()
+	client := NewHTTPClient(proxyURL, 9*time.Second)
 	netease := NewNeteaseSource(client)
 	kugou := NewKugouSource(client)
 	migu := NewMiguSource(client)
@@ -131,9 +144,14 @@ func (e *Engine) ApplySettings(settings model.AppSettings) {
 	}
 }
 
-// FetchLyricsForCandidate enriches a chosen candidate with synchronized lyrics if missing.
-func (e *Engine) FetchLyricsForCandidate(ctx context.Context, track model.Track, cand *model.Candidate, settings model.AppSettings) (string, []model.SourceTrace) {
-	e.ApplySettings(settings)
+type lyricsProvider struct {
+	key        string
+	label      string
+	src        LyricsSource
+	mergeTrans bool
+}
+
+func (e *Engine) enabledLyricsProviders(settings model.AppSettings) []lyricsProvider {
 	e.mu.RLock()
 	netease := e.netease
 	kugou := e.kugou
@@ -141,50 +159,152 @@ func (e *Engine) FetchLyricsForCandidate(ctx context.Context, track model.Track,
 	lrclib := e.lrclib
 	e.mu.RUnlock()
 
-	q := ParseQueryFromTrack(track)
-	var traces []model.SourceTrace
-	var found string
+	catalog := map[string]lyricsProvider{
+		"netease": {key: "netease", label: "网易云歌词", src: netease, mergeTrans: settings.WriteLrcTrans},
+		"kugou":   {key: "kugou", label: "酷狗歌词", src: kugou},
+		"migu":    {key: "migu", label: "咪咕歌词", src: migu},
+		"lrclib":  {key: "lrclib", label: "LRCLIB 歌词", src: lrclib},
+	}
 
-	if netease != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		lrc, lTrace := netease.FetchLyrics(lCtx, q, cand, settings.WriteLrcTrans)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			found = lrc
+	var out []lyricsProvider
+	seen := make(map[string]bool)
+	for _, k := range settings.SourcesOrder {
+		if p, ok := catalog[k]; ok && p.src != nil && !seen[k] {
+			seen[k] = true
+			out = append(out, p)
 		}
 	}
-	if found == "" && kugou != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		lrc, lTrace := kugou.FetchLyrics(lCtx, q, cand, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			found = lrc
+	if len(out) == 0 {
+		for _, k := range []string{"netease", "kugou", "migu", "lrclib"} {
+			if p, ok := catalog[k]; ok && p.src != nil {
+				out = append(out, p)
+			}
 		}
 	}
-	if found == "" && migu != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		lrc, lTrace := migu.FetchLyrics(lCtx, q, cand, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			found = lrc
+	return out
+}
+
+// fetchLyricsFast races enabled lyrics sources in parallel tiers (2 per tier),
+// skips circuit-broken sources, prefers bilingual Netease lyrics briefly when WriteLrcTrans is enabled,
+// and cancels slower sibling calls as soon as a valid lyric is found.
+func (e *Engine) fetchLyricsFast(ctx context.Context, q Query, chosen *model.Candidate, settings model.AppSettings, perSourceTimeout time.Duration) (string, string, []model.SourceTrace) {
+	providers := e.enabledLyricsProviders(settings)
+	var allTraces []model.SourceTrace
+
+	for start := 0; start < len(providers); start += 2 {
+		if ctx.Err() != nil {
+			break
+		}
+		end := minInt(start+2, len(providers))
+		batch := providers[start:end]
+
+		var active []lyricsProvider
+		for _, p := range batch {
+			if ok, rem, lastErr := e.breaker.Allow(p.key); !ok {
+				allTraces = append(allTraces, model.SourceTrace{
+					Source:    p.label,
+					OK:        false,
+					ErrorCode: lastErr,
+					Detail:    fmt.Sprintf("已临时熔断冷却中（剩余 %ds，跳过等待）", maxInt(1, int(rem.Seconds()))),
+				})
+				continue
+			}
+			active = append(active, p)
+		}
+		if len(active) == 0 {
+			continue
+		}
+
+		type lrcRes struct {
+			idx   int
+			p     lyricsProvider
+			lrc   string
+			trace model.SourceTrace
+		}
+
+		tierCtx, tierCancel := context.WithTimeout(ctx, perSourceTimeout)
+		resCh := make(chan lrcRes, len(active))
+		for i, p := range active {
+			i, p := i, p
+			go func() {
+				lrc, tr := p.src.FetchLyrics(tierCtx, q, chosen, p.mergeTrans)
+				resCh <- lrcRes{idx: i, p: p, lrc: strings.TrimSpace(lrc), trace: tr}
+			}()
+		}
+
+		results := make([]*lrcRes, len(active))
+		received := 0
+		var picked *lrcRes
+		var graceTimer *time.Timer
+		var graceCh <-chan time.Time
+
+		for received < len(active) {
+			select {
+			case r := <-resCh:
+				received++
+				rCopy := r
+				results[r.idx] = &rCopy
+				if r.lrc != "" {
+					if r.idx == 0 {
+						// Primary source in this tier hit -> take immediately and cancel sibling
+						picked = &rCopy
+						tierCancel()
+					} else if picked == nil {
+						picked = &rCopy
+						// If primary is Netease with bilingual lyrics enabled, grant a brief 450ms grace window
+						if active[0].key == "netease" && settings.WriteLrcTrans && results[0] == nil {
+							graceTimer = time.NewTimer(450 * time.Millisecond)
+							graceCh = graceTimer.C
+						} else {
+							tierCancel()
+						}
+					}
+				}
+			case <-graceCh:
+				tierCancel()
+				graceCh = nil
+			}
+			if picked != nil && (graceCh == nil || received == len(active)) {
+				break
+			}
+		}
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+		tierCancel()
+
+		// Record breaker stats & traces for completed calls in deterministic order
+		for _, r := range results {
+			if r == nil {
+				continue
+			}
+			if r.trace.OK || !isBreakerErrorCode(r.trace.ErrorCode) {
+				e.breaker.RecordSuccess(r.p.key)
+			} else if ctx.Err() == nil && picked == nil {
+				// Only penalize breaker if the call genuinely failed rather than being cancelled by sibling win
+				e.breaker.RecordFailure(r.p.key, r.p.label, r.trace.ErrorCode)
+			}
+			allTraces = append(allTraces, r.trace)
+		}
+
+		if picked != nil {
+			lyrics := picked.lrc
+			if settings.AutoSimplified {
+				lyrics = ConvertLyricsToSimplified(lyrics)
+			}
+			return lyrics, picked.p.label, allTraces
 		}
 	}
-	if found == "" && lrclib != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, cand, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			found = lrc
-		}
-	}
-	if found != "" && settings.AutoSimplified {
-		found = ConvertLyricsToSimplified(found)
-	}
-	return found, traces
+
+	return "", "", allTraces
+}
+
+// FetchLyricsForCandidate enriches a chosen candidate with synchronized lyrics if missing.
+func (e *Engine) FetchLyricsForCandidate(ctx context.Context, track model.Track, cand *model.Candidate, settings model.AppSettings) (string, []model.SourceTrace) {
+	e.ApplySettings(settings)
+	q := ParseQueryFromTrack(track)
+	lrc, _, traces := e.fetchLyricsFast(ctx, q, cand, settings, 8*time.Second)
+	return lrc, traces
 }
 
 func makeFieldSet(fields []string) map[string]bool {
@@ -219,10 +339,6 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	e.ApplySettings(settings)
 	e.mu.RLock()
 	sourcesMap := e.sources
-	netease := e.netease
-	kugou := e.kugou
-	migu := e.migu
-	lrclib := e.lrclib
 	e.mu.RUnlock()
 
 	fieldSet := makeFieldSet(scrapeFields)
@@ -236,65 +352,25 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		}
 	}
 
-	// Fast surgical path: when user explicitly chose ONLY "lyrics", query lyrics sources directly
+	// Fast surgical path: when user explicitly chose ONLY "lyrics", race lyrics sources directly
 	// without hitting Apple Music / MusicBrainz / QQ Music or downloading covers.
 	if isLyricsOnlyFields(fieldSet) {
-		emit("定向检索同步 LRC 歌词")
-		lyricsTimeout := time.Duration(12+settings.ScrapeMaxRetries*5) * time.Second
-		var lyrics string
-		var lrcSource string
-		if netease != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := netease.FetchLyrics(lCtx, q, nil, settings.WriteLrcTrans)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-				lrcSource = "网易云歌词"
-			}
+		emit("并发检索同步 LRC 歌词")
+		lyricsTimeout := time.Duration(8+settings.ScrapeMaxRetries*3) * time.Second
+		if lyricsTimeout > 18*time.Second {
+			lyricsTimeout = 18 * time.Second
 		}
-		if lyrics == "" && kugou != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := kugou.FetchLyrics(lCtx, q, nil, false)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-				lrcSource = "酷狗歌词"
-			}
-		}
-		if lyrics == "" && migu != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := migu.FetchLyrics(lCtx, q, nil, false)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-				lrcSource = "咪咕歌词"
-			}
-		}
-		if lyrics == "" && lrclib != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := lrclib.FetchLyrics(lCtx, q, nil, false)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-				lrcSource = "LRCLIB 歌词"
-			}
-		}
+		lyrics, lrcSource, lTraces := e.fetchLyricsFast(ctx, q, nil, settings, lyricsTimeout)
+		traces = append(traces, lTraces...)
 		if strings.TrimSpace(lyrics) == "" {
 			return ScrapeOutcome{
 				Status:       "failed",
 				ErrorCode:    "NO_MATCH",
-				ErrorMessage: "未从网易云、酷狗、咪咕或 LRCLIB 找到匹配歌词",
+				ErrorMessage: "未从已启用歌词源找到匹配歌词",
 				RawLog:       collectRawLogs(traces),
 				Traces:       traces,
 				Candidates:   []model.Candidate{},
 			}
-		}
-		if settings.AutoSimplified {
-			lyrics = ConvertLyricsToSimplified(lyrics)
 		}
 		best := model.Candidate{
 			ID:         "lyrics:" + track.ID,
@@ -360,68 +436,154 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		}
 	}
 
-	// Per-source timeout leaves room for rate-limit backoff & retries
-	perSourceTimeout := time.Duration(12+settings.ScrapeMaxRetries*8) * time.Second
-	if perSourceTimeout > 40*time.Second {
-		perSourceTimeout = 40 * time.Second
+	// Snappy per-source timeout leaves room for backoff retries without stalling the queue
+	perSourceTimeout := time.Duration(8+settings.ScrapeMaxRetries*4) * time.Second
+	if perSourceTimeout > 20*time.Second {
+		perSourceTimeout = 20 * time.Second
 	}
 
-	// Query metadata sources sequentially with retry-aware per-source timeout so traces stream clearly
-	for _, src := range metaSources {
+	var fq Query
+	runFilenameCue := false
+	if isMismatch {
+		fq = BuildFilenameCueQuery(track)
+		if NormalizeForMatch(fq.Title) != "" && NormalizeForMatch(fq.Title) != NormalizeForMatch(q.Title) {
+			runFilenameCue = true
+		}
+	}
+	wantCover := wantField(fieldSet, "cover")
+
+	// Query metadata sources in parallel tiers (3 sources per tier) for 3-5x speedup while
+	// still stopping early once Tier 1 produces a strong match + usable cover.
+	const tierSize = 3
+	for tierStart := 0; tierStart < len(metaSources); tierStart += tierSize {
 		if ctx.Err() != nil {
 			break
 		}
-		emit("检索 " + src.DisplayName())
-		sCtx, cancel := context.WithTimeout(ctx, perSourceTimeout)
-		cands, tr := src.Search(sCtx, q)
-		cancel()
+		tierEnd := minInt(tierStart+tierSize, len(metaSources))
+		tier := metaSources[tierStart:tierEnd]
 
-		traces = append(traces, tr)
-		emit("已检索 " + src.DisplayName())
+		tierNames := make([]string, 0, len(tier))
+		for _, src := range tier {
+			tierNames = append(tierNames, src.DisplayName())
+		}
+		emit("并发检索 " + strings.Join(tierNames, " / "))
 
-		switch tr.ErrorCode {
-		case "RATE_LIMIT":
-			rateLimitCount++
-		case "TIMEOUT":
-			timeoutCount++
-		case "NETWORK_ERROR":
-			networkErrCount++
+		type srcResult struct {
+			src     Source
+			skipped bool
+			cands   []model.Candidate
+			tr      model.SourceTrace
+			fCands  []model.Candidate
+			fTr     *model.SourceTrace
+		}
+		results := make([]srcResult, len(tier))
+		var wg sync.WaitGroup
+
+		for idx, src := range tier {
+			idx, src := idx, src
+			if ok, rem, lastErr := e.breaker.Allow(src.Name()); !ok {
+				results[idx] = srcResult{
+					src:     src,
+					skipped: true,
+					tr: model.SourceTrace{
+						Source:    src.DisplayName(),
+						OK:        false,
+						ErrorCode: lastErr,
+						Detail:    fmt.Sprintf("已临时熔断冷却中（剩余 %ds，跳过等待）", maxInt(1, int(rem.Seconds()))),
+					},
+				}
+				continue
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var subWG sync.WaitGroup
+				var cands []model.Candidate
+				var tr model.SourceTrace
+				var fCands []model.Candidate
+				var fTr model.SourceTrace
+				hasF := false
+
+				subWG.Add(1)
+				go func() {
+					defer subWG.Done()
+					sCtx, cancel := context.WithTimeout(ctx, perSourceTimeout)
+					cands, tr = src.Search(sCtx, q)
+					cancel()
+				}()
+
+				if runFilenameCue && ctx.Err() == nil {
+					hasF = true
+					subWG.Add(1)
+					go func() {
+						defer subWG.Done()
+						fCtx, fCancel := context.WithTimeout(ctx, minDuration(perSourceTimeout, 8*time.Second))
+						fCands, fTr = src.Search(fCtx, fq)
+						fCancel()
+						fTr.Source = src.DisplayName() + " (文件名线索)"
+					}()
+				}
+
+				subWG.Wait()
+				res := srcResult{src: src, cands: cands, tr: tr, fCands: fCands}
+				if hasF {
+					res.fTr = &fTr
+				}
+				results[idx] = res
+			}()
 		}
 
-		for i := range cands {
-			if settings.AutoSimplified {
-				NormalizeCandidateSimplified(&cands[i])
-			}
-			cands[i].Confidence = scoreCandidate(q, cands[i])
-			cands[i].MatchNotes = buildMatchNotes(q, cands[i])
-			if isMismatch {
-				cands[i].MatchNotes = "标签线索 · " + cands[i].MatchNotes
-			}
-			allCands = append(allCands, cands[i])
-		}
+		wg.Wait()
 
-		// Dual-cue cross-check when filename contradicts embedded tags: also search by filename cue
-		if isMismatch && ctx.Err() == nil {
-			fq := BuildFilenameCueQuery(track)
-			if NormalizeForMatch(fq.Title) != "" && NormalizeForMatch(fq.Title) != NormalizeForMatch(q.Title) {
-				fCtx, fCancel := context.WithTimeout(ctx, 8*time.Second)
-				fCands, fTr := src.Search(fCtx, fq)
-				fCancel()
-				fTr.Source = src.DisplayName() + " (文件名线索)"
-				traces = append(traces, fTr)
-				for i := range fCands {
+		for _, res := range results {
+			traces = append(traces, res.tr)
+			if !res.skipped {
+				if res.tr.OK || !isBreakerErrorCode(res.tr.ErrorCode) {
+					e.breaker.RecordSuccess(res.src.Name())
+				} else if ctx.Err() == nil {
+					e.breaker.RecordFailure(res.src.Name(), res.src.DisplayName(), res.tr.ErrorCode)
+				}
+			}
+
+			switch res.tr.ErrorCode {
+			case "RATE_LIMIT":
+				rateLimitCount++
+			case "TIMEOUT":
+				timeoutCount++
+			case "NETWORK_ERROR":
+				networkErrCount++
+			}
+
+			for i := range res.cands {
+				if settings.AutoSimplified {
+					NormalizeCandidateSimplified(&res.cands[i])
+				}
+				res.cands[i].Confidence = scoreCandidate(q, res.cands[i])
+				res.cands[i].MatchNotes = buildMatchNotes(q, res.cands[i])
+				if isMismatch {
+					res.cands[i].MatchNotes = "标签线索 · " + res.cands[i].MatchNotes
+				}
+				allCands = append(allCands, res.cands[i])
+			}
+
+			if res.fTr != nil {
+				traces = append(traces, *res.fTr)
+				for i := range res.fCands {
 					if settings.AutoSimplified {
-						NormalizeCandidateSimplified(&fCands[i])
+						NormalizeCandidateSimplified(&res.fCands[i])
 					}
-					fCands[i].Confidence = scoreCandidate(fq, fCands[i])
-					fCands[i].MatchNotes = "文件名线索 · " + buildMatchNotes(fq, fCands[i])
-					allCands = append(allCands, fCands[i])
+					res.fCands[i].Confidence = scoreCandidate(fq, res.fCands[i])
+					res.fCands[i].MatchNotes = "文件名线索 · " + buildMatchNotes(fq, res.fCands[i])
+					allCands = append(allCands, res.fCands[i])
 				}
 			}
 		}
 
-		// Fast path: if not conflicting and we already have ultra-confident match + hi-res cover, stop early
-		if !isMismatch && hasUltraMatch(allCands) && hasHighResCover(allCands) {
+		emit("已完成 " + strings.Join(tierNames, " / "))
+
+		// Fast path: if not conflicting and we already have a strong match (+ usable cover when requested), stop early!
+		if !isMismatch && hasUltraMatch(allCands) && (!wantCover || hasHighResCover(allCands)) {
 			break
 		}
 	}
@@ -497,71 +659,67 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	emit("字段级融合（高分封面与发行信息）")
 	fused := fuseFields(best, allCands)
 
-	// Fetch lyrics only when lyrics field is requested (Netease -> Kugou -> Migu -> LRCLIB)
-	var lyrics string
-	if wantField(fieldSet, "lyrics") {
-		emit("拉取同步 LRC 歌词")
-		lyricsTimeout := time.Duration(10+settings.ScrapeMaxRetries*4) * time.Second
-		if netease != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := netease.FetchLyrics(lCtx, q, &fused, settings.WriteLrcTrans)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-			}
-		}
-		if lyrics == "" && kugou != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := kugou.FetchLyrics(lCtx, q, &fused, false)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-			}
-		}
-		if lyrics == "" && migu != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := migu.FetchLyrics(lCtx, q, &fused, false)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-			}
-		}
-		if lyrics == "" && lrclib != nil {
-			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-			lrc, lTrace := lrclib.FetchLyrics(lCtx, q, &fused, false)
-			cancel()
-			traces = append(traces, lTrace)
-			if lrc != "" {
-				lyrics = lrc
-			}
-		}
-		if lyrics != "" {
-			if settings.AutoSimplified {
-				lyrics = ConvertLyricsToSimplified(lyrics)
-			}
-			fused.Tags.Lyrics = lyrics
-			deduped[0].Tags.Lyrics = lyrics
-		}
+	// Fetch lyrics and download cover art IN PARALLEL since they are completely independent
+	var (
+		lyrics     string
+		lrcTraces  []model.SourceTrace
+		coverBytes []byte
+		coverInfo  string
+		coverTrace *model.SourceTrace
+		enrichWG   sync.WaitGroup
+	)
+	needLyrics := wantField(fieldSet, "lyrics")
+	needCover := wantField(fieldSet, "cover") && fused.CoverURL != ""
+	if needLyrics && needCover {
+		emit("并发拉取同步歌词与高清封面")
+	} else if needLyrics {
+		emit("并发拉取同步 LRC 歌词")
+	} else if needCover {
+		emit("下载并校验封面画质")
 	}
 
-	// Download & verify cover art dimensions only when cover field is requested
-	var coverBytes []byte
-	var coverInfo string
-	if wantField(fieldSet, "cover") && fused.CoverURL != "" {
-		emit("下载并校验封面画质")
-		cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		imgBytes, info, cTrace := e.DownloadCover(cCtx, fused.CoverURL, settings.MinCoverSize)
-		cancel()
-		traces = append(traces, cTrace)
-		if len(imgBytes) > 0 {
+	if needLyrics {
+		enrichWG.Add(1)
+		go func() {
+			defer enrichWG.Done()
+			lyricsTimeout := time.Duration(8+settings.ScrapeMaxRetries*3) * time.Second
+			if lyricsTimeout > 16*time.Second {
+				lyricsTimeout = 16 * time.Second
+			}
+			lrc, _, lTr := e.fetchLyricsFast(ctx, q, &fused, settings, lyricsTimeout)
+			lyrics = lrc
+			lrcTraces = lTr
+		}()
+	}
+
+	if needCover {
+		enrichWG.Add(1)
+		go func() {
+			defer enrichWG.Done()
+			cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			imgBytes, info, cTr := e.DownloadCover(cCtx, fused.CoverURL, settings.MinCoverSize)
+			cancel()
 			coverBytes = imgBytes
 			coverInfo = info
-			fused.Tags.CoverInfo = info
-			deduped[0].Tags.CoverInfo = info
-		}
+			coverTrace = &cTr
+		}()
+	}
+
+	enrichWG.Wait()
+
+	if len(lrcTraces) > 0 {
+		traces = append(traces, lrcTraces...)
+	}
+	if lyrics != "" {
+		fused.Tags.Lyrics = lyrics
+		deduped[0].Tags.Lyrics = lyrics
+	}
+	if coverTrace != nil {
+		traces = append(traces, *coverTrace)
+	}
+	if len(coverBytes) > 0 {
+		fused.Tags.CoverInfo = coverInfo
+		deduped[0].Tags.CoverInfo = coverInfo
 	}
 
 	deduped[0] = fused
@@ -634,10 +792,6 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 	e.ApplySettings(settings)
 	e.mu.RLock()
 	sourcesMap := e.sources
-	netease := e.netease
-	kugou := e.kugou
-	migu := e.migu
-	lrclib := e.lrclib
 	e.mu.RUnlock()
 
 	rawURL = strings.TrimSpace(rawURL)
@@ -682,59 +836,42 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 	best := cands[0]
 	q := ParseQueryFromTrack(track)
 
-	// Also fetch lyrics for URL-fetched track
-	if netease != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
-		lrc, lTrace := netease.FetchLyrics(lCtx, q, &best, settings.WriteLrcTrans)
-		cancel()
-		traces = append(traces, lTrace)
+	// Fetch lyrics & cover in parallel for URL-fetched track
+	var (
+		lrcTraces  []model.SourceTrace
+		coverBytes []byte
+		coverInfo  string
+		coverTrace *model.SourceTrace
+		urlWG      sync.WaitGroup
+	)
+	urlWG.Add(1)
+	go func() {
+		defer urlWG.Done()
+		lrc, _, lTr := e.fetchLyricsFast(ctx, q, &best, settings, 7*time.Second)
+		lrcTraces = lTr
 		if lrc != "" {
 			best.Tags.Lyrics = lrc
 		}
-	}
-	if best.Tags.Lyrics == "" && kugou != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
-		lrc, lTrace := kugou.FetchLyrics(lCtx, q, &best, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			best.Tags.Lyrics = lrc
-		}
-	}
-	if best.Tags.Lyrics == "" && migu != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
-		lrc, lTrace := migu.FetchLyrics(lCtx, q, &best, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			best.Tags.Lyrics = lrc
-		}
-	}
-	if best.Tags.Lyrics == "" && lrclib != nil {
-		lCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
-		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, &best, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			best.Tags.Lyrics = lrc
-		}
-	}
-	if best.Tags.Lyrics != "" && settings.AutoSimplified {
-		best.Tags.Lyrics = ConvertLyricsToSimplified(best.Tags.Lyrics)
-	}
-
-	var coverBytes []byte
-	var coverInfo string
+	}()
 	if best.CoverURL != "" {
-		cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		imgBytes, info, cTrace := e.DownloadCover(cCtx, best.CoverURL, settings.MinCoverSize)
-		cancel()
-		traces = append(traces, cTrace)
-		if len(imgBytes) > 0 {
+		urlWG.Add(1)
+		go func() {
+			defer urlWG.Done()
+			cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			imgBytes, info, cTr := e.DownloadCover(cCtx, best.CoverURL, settings.MinCoverSize)
+			cancel()
 			coverBytes = imgBytes
 			coverInfo = info
-			best.Tags.CoverInfo = info
-		}
+			coverTrace = &cTr
+		}()
+	}
+	urlWG.Wait()
+	traces = append(traces, lrcTraces...)
+	if coverTrace != nil {
+		traces = append(traces, *coverTrace)
+	}
+	if len(coverBytes) > 0 {
+		best.Tags.CoverInfo = coverInfo
 	}
 	cands[0] = best
 
@@ -767,18 +904,68 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 func (e *Engine) DownloadCover(ctx context.Context, coverURL string, minSize int) ([]byte, string, model.SourceTrace) {
 	start := time.Now()
 	trace := model.SourceTrace{Source: "封面下载校验"}
-	if strings.TrimSpace(coverURL) == "" {
+	coverURL = strings.TrimSpace(coverURL)
+	if coverURL == "" {
 		return nil, "", trace
 	}
+
+	buildFromCache := func(entry *coverCacheEntry, prefix string) ([]byte, string, model.SourceTrace) {
+		info := formatCachedCoverInfo(entry)
+		trace.ElapsedMs = time.Since(start).Milliseconds()
+		trace.OK = true
+		if minSize > 0 && entry.width > 0 && entry.height > 0 && (entry.width < minSize || entry.height < minSize) {
+			trace.Warn = true
+			trace.Detail = fmt.Sprintf("%s %s（低于设定的 %dpx 阈值）", prefix, info, minSize)
+		} else {
+			trace.Detail = fmt.Sprintf("%s %s", prefix, info)
+		}
+		return entry.data, info, trace
+	}
+
+	// Fast memory cache + singleflight deduplication (same album cover downloaded only once!)
+	var flight *coverFlight
+	if e.covers != nil {
+		entry, fl, isLeader := e.covers.AcquireFlight(coverURL)
+		if entry != nil {
+			return buildFromCache(entry, "命中封面内存缓存 ·")
+		}
+		if !isLeader && fl != nil {
+			select {
+			case <-fl.done:
+				if fl.entry != nil {
+					return buildFromCache(fl.entry, "复用同专辑封面 ·")
+				}
+				trace.ElapsedMs = time.Since(start).Milliseconds()
+				trace.ErrorCode = fl.code
+				trace.Detail = fl.err
+				return nil, "", trace
+			case <-ctx.Done():
+				trace.ElapsedMs = time.Since(start).Milliseconds()
+				trace.ErrorCode = "TIMEOUT"
+				trace.Detail = "等待封面下载超时"
+				return nil, "", trace
+			}
+		}
+		flight = fl
+	}
+
+	finishFail := func(code, msg string) ([]byte, string, model.SourceTrace) {
+		trace.ElapsedMs = time.Since(start).Milliseconds()
+		trace.ErrorCode = code
+		trace.Detail = msg
+		if e.covers != nil && flight != nil {
+			e.covers.FinishFlight(coverURL, flight, nil, code, msg)
+		}
+		return nil, "", trace
+	}
+
 	e.mu.RLock()
 	client := e.httpClient
 	e.mu.RUnlock()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, coverURL, nil)
 	if err != nil {
-		trace.ErrorCode = "NETWORK_ERROR"
-		trace.Detail = err.Error()
-		return nil, "", trace
+		return finishFail("NETWORK_ERROR", err.Error())
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
@@ -786,22 +973,16 @@ func (e *Engine) DownloadCover(ctx context.Context, coverURL string, minSize int
 	trace.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil {
 		code, msg := ClassifyHTTPError(0, err)
-		trace.ErrorCode = code
-		trace.Detail = msg
-		return nil, "", trace
+		return finishFail(code, msg)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		code, msg := ClassifyHTTPError(resp.StatusCode, nil)
-		trace.ErrorCode = code
-		trace.Detail = fmt.Sprintf("封面下载失败 (HTTP %d): %s", resp.StatusCode, msg)
-		return nil, "", trace
+		return finishFail(code, fmt.Sprintf("封面下载失败 (HTTP %d): %s", resp.StatusCode, msg))
 	}
 	imgBytes, err := io.ReadAll(io.LimitReader(resp.Body, 12<<20))
 	if err != nil || len(imgBytes) < 1024 {
-		trace.ErrorCode = "PARSE_ERROR"
-		trace.Detail = "封面内容无效或过小"
-		return nil, "", trace
+		return finishFail("PARSE_ERROR", "封面内容无效或过小")
 	}
 
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(imgBytes))
@@ -810,20 +991,27 @@ func (e *Engine) DownloadCover(ctx context.Context, coverURL string, minSize int
 		ct := http.DetectContentType(imgBytes)
 		isWebP := len(imgBytes) >= 12 && string(imgBytes[:4]) == "RIFF" && string(imgBytes[8:12]) == "WEBP"
 		if !strings.HasPrefix(ct, "image/") && !isWebP {
-			trace.ErrorCode = "PARSE_ERROR"
-			trace.Detail = "无法解析封面图像格式"
-			return nil, "", trace
+			return finishFail("PARSE_ERROR", "无法解析封面图像格式")
 		}
 		fmtName := strings.ToUpper(strings.TrimPrefix(ct, "image/"))
 		if isWebP {
 			fmtName = "WEBP"
 		}
 		info := fmt.Sprintf("%s (%.0f KB)", fmtName, float64(len(imgBytes))/1024.0)
+		entry := &coverCacheEntry{data: imgBytes, format: fmtName, info: info}
+		if e.covers != nil && flight != nil {
+			e.covers.FinishFlight(coverURL, flight, entry, "", "")
+		}
 		trace.OK = true
 		trace.Detail = fmt.Sprintf("已获取封面 %s", info)
 		return imgBytes, info, trace
 	}
-	info := fmt.Sprintf("%d×%d %s (%.0f KB)", cfg.Width, cfg.Height, strings.ToUpper(format), float64(len(imgBytes))/1024.0)
+	fmtName := strings.ToUpper(format)
+	info := fmt.Sprintf("%d×%d %s (%.0f KB)", cfg.Width, cfg.Height, fmtName, float64(len(imgBytes))/1024.0)
+	entry := &coverCacheEntry{data: imgBytes, width: cfg.Width, height: cfg.Height, format: fmtName, info: info}
+	if e.covers != nil && flight != nil {
+		e.covers.FinishFlight(coverURL, flight, entry, "", "")
+	}
 	trace.OK = true
 	if minSize > 0 && (cfg.Width < minSize || cfg.Height < minSize) {
 		trace.Warn = true
@@ -1022,7 +1210,7 @@ func deduplicateCandidates(cands []model.Candidate, max int) []model.Candidate {
 
 func hasUltraMatch(cands []model.Candidate) bool {
 	for _, c := range cands {
-		if c.Confidence >= 94 {
+		if c.Confidence >= 90 {
 			return true
 		}
 	}
@@ -1031,11 +1219,18 @@ func hasUltraMatch(cands []model.Candidate) bool {
 
 func hasHighResCover(cands []model.Candidate) bool {
 	for _, c := range cands {
-		if (c.Source == "Apple Music" || c.Source == "酷狗音乐" || c.Source == "Deezer") && c.CoverURL != "" && c.Confidence >= 85 {
+		if c.CoverURL != "" && c.Confidence >= 85 {
 			return true
 		}
 	}
 	return false
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func completenessScore(c model.Candidate) int {

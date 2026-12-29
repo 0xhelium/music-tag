@@ -25,9 +25,9 @@ type NeteaseSource struct {
 func NewNeteaseSource(client *http.Client) *NeteaseSource {
 	n := &NeteaseSource{
 		client:  client,
-		limiter: NewRateLimiter(450 * time.Millisecond),
+		limiter: NewRateLimiter(150 * time.Millisecond),
 	}
-	n.maxRetries.Store(3)
+	n.maxRetries.Store(2)
 	return n
 }
 

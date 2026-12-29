@@ -24,9 +24,9 @@ type QQMusicSource struct {
 func NewQQMusicSource(client *http.Client) *QQMusicSource {
 	q := &QQMusicSource{
 		client:  client,
-		limiter: NewRateLimiter(500 * time.Millisecond),
+		limiter: NewRateLimiter(200 * time.Millisecond),
 	}
-	q.maxRetries.Store(3)
+	q.maxRetries.Store(2)
 	return q
 }
 

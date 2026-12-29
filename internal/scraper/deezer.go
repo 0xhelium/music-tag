@@ -25,9 +25,9 @@ type DeezerSource struct {
 func NewDeezerSource(client *http.Client) *DeezerSource {
 	d := &DeezerSource{
 		client:  client,
-		limiter: NewRateLimiter(400 * time.Millisecond),
+		limiter: NewRateLimiter(150 * time.Millisecond),
 	}
-	d.maxRetries.Store(3)
+	d.maxRetries.Store(2)
 	return d
 }
 

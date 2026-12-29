@@ -21,9 +21,9 @@ type LRCLIBSource struct {
 func NewLRCLIBSource(client *http.Client) *LRCLIBSource {
 	l := &LRCLIBSource{
 		client:  client,
-		limiter: NewRateLimiter(350 * time.Millisecond),
+		limiter: NewRateLimiter(150 * time.Millisecond),
 	}
-	l.maxRetries.Store(3)
+	l.maxRetries.Store(2)
 	return l
 }
 
