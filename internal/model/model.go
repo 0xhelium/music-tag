@@ -129,6 +129,8 @@ type BatchJob struct {
 	StagedCount int       `json:"staged_count"`
 	ReviewCount int       `json:"review_count"`
 	FailedCount int       `json:"failed_count"`
+	Appended    bool      `json:"appended,omitempty"`
+	AddedCount  int       `json:"added_count,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }

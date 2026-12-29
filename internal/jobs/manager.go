@@ -57,15 +57,55 @@ func (c *activeControl) WaitIfPaused(ctx context.Context) error {
 	}
 }
 
+type queuedTask struct {
+	item             model.JobItem
+	preferredSources []string
+	scrapeFields     []string
+}
+
+type activeScrapeSession struct {
+	jobID   string
+	ctrl    *activeControl
+	ctx     context.Context
+	workers int
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	pending  []queuedTask
+	active   map[string]struct{} // trackIDs currently queued or running in this session
+	inFlight int
+	closed   bool
+}
+
+func newActiveScrapeSession(jobID string, ctx context.Context, ctrl *activeControl, workers int, items []model.JobItem, sources []string, fields []string) *activeScrapeSession {
+	s := &activeScrapeSession{
+		jobID:   jobID,
+		ctrl:    ctrl,
+		ctx:     ctx,
+		workers: workers,
+		pending: make([]queuedTask, 0, len(items)),
+		active:  make(map[string]struct{}, len(items)),
+	}
+	s.cond = sync.NewCond(&s.mu)
+	srcCopy := append([]string(nil), sources...)
+	fldCopy := append([]string(nil), fields...)
+	for _, it := range items {
+		s.pending = append(s.pending, queuedTask{item: it, preferredSources: srcCopy, scrapeFields: fldCopy})
+		s.active[it.TrackID] = struct{}{}
+	}
+	return s
+}
+
 type Manager struct {
 	store        *store.Store
 	engine       *scraper.Engine
 	maxWorkers   int
 	trackTimeout time.Duration
 
-	mu          sync.RWMutex
-	controls    map[string]*activeControl
-	subscribers map[chan model.SSEEvent]struct{}
+	mu           sync.RWMutex
+	activeScrape *activeScrapeSession
+	controls     map[string]*activeControl
+	subscribers  map[chan model.SSEEvent]struct{}
 }
 
 func NewManager(st *store.Store, eng *scraper.Engine, maxWorkers int, trackTimeoutSec int) *Manager {
@@ -140,21 +180,140 @@ func (m *Manager) effectiveTrackTimeout(settings model.AppSettings) time.Duratio
 	return dyn
 }
 
-func (m *Manager) StartScrapeJob(title string, trackIDs []string, preferredSources []string) (model.BatchJob, error) {
+func dedupTrackIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (m *Manager) StartScrapeJob(title string, trackIDs []string, preferredSources []string, scrapeFields ...string) (model.BatchJob, error) {
+	trackIDs = dedupTrackIDs(trackIDs)
 	if len(trackIDs) == 0 {
 		return model.BatchJob{}, fmt.Errorf("未选中任何音轨")
-	}
-	if title == "" {
-		title = fmt.Sprintf("批量刮削 (%d 首)", len(trackIDs))
 	}
 
 	settings, _ := m.store.GetSettings()
 	workers := m.effectiveWorkers(settings)
 
+	// If a scrape job is currently active (running or paused), push new tracks into its queue
+	// instead of spawning a second parallel worker pool or overwriting the live task bar.
+	m.mu.Lock()
+	if s := m.activeScrape; s != nil {
+		s.mu.Lock()
+		if !s.closed && s.ctx.Err() == nil {
+			newIDs := make([]string, 0, len(trackIDs))
+			for _, tid := range trackIDs {
+				if _, exists := s.active[tid]; !exists {
+					newIDs = append(newIDs, tid)
+					s.active[tid] = struct{}{}
+				}
+			}
+			jobID := s.jobID
+			if len(newIDs) == 0 {
+				s.mu.Unlock()
+				m.mu.Unlock()
+				job, err := m.store.GetBatchJob(jobID)
+				if err != nil {
+					return model.BatchJob{}, err
+				}
+				job.Appended = true
+				job.AddedCount = 0
+				return job, nil
+			}
+			// Keep session alive while persisting appended items outside locks
+			s.inFlight++
+			s.mu.Unlock()
+			m.mu.Unlock()
+
+			newItems, updatedJob, err := m.store.AppendJobItems(jobID, newIDs)
+			srcCopy := append([]string(nil), preferredSources...)
+			fldCopy := append([]string(nil), scrapeFields...)
+
+			s.mu.Lock()
+			s.inFlight--
+			if err != nil || s.closed || s.ctx.Err() != nil {
+				for _, tid := range newIDs {
+					delete(s.active, tid)
+				}
+				s.cond.Broadcast()
+				s.mu.Unlock()
+				if err != nil {
+					return model.BatchJob{}, err
+				}
+				// Session was cancelled mid-append; return refreshed state
+				job, jErr := m.store.GetBatchJob(jobID)
+				return job, jErr
+			}
+			for _, it := range newItems {
+				s.pending = append(s.pending, queuedTask{item: it, preferredSources: srcCopy, scrapeFields: fldCopy})
+			}
+			s.cond.Broadcast()
+			s.mu.Unlock()
+
+			updatedJob.Appended = true
+			updatedJob.AddedCount = len(newItems)
+
+			logger.Module("jobs").Info("追加曲目到当前刮削队列",
+				"job_id", jobID,
+				"added", len(newItems),
+				"total", updatedJob.Total,
+				"sources", preferredSources,
+				"fields", scrapeFields,
+			)
+			for _, it := range newItems {
+				m.Publish(model.SSEEvent{
+					Type:    "item_update",
+					JobID:   jobID,
+					TrackID: it.TrackID,
+					Payload: it,
+				})
+			}
+			m.Publish(model.SSEEvent{
+				Type:    "job_update",
+				JobID:   jobID,
+				Payload: updatedJob,
+			})
+			m.Publish(model.SSEEvent{
+				Type:  "log",
+				JobID: jobID,
+				Payload: map[string]any{
+					"level":   "info",
+					"message": fmt.Sprintf("➕ 已追加 %d 首曲目到当前刮削队列（队列共 %d 首）", len(newItems), updatedJob.Total),
+				},
+			})
+			return updatedJob, nil
+		}
+		s.mu.Unlock()
+	}
+
+	if title == "" {
+		title = fmt.Sprintf("批量刮削 (%d 首)", len(trackIDs))
+	}
+
 	job, items, err := m.store.CreateBatchJob(title, trackIDs)
 	if err != nil {
+		m.mu.Unlock()
 		return model.BatchJob{}, err
 	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ctrl := &activeControl{cancelFn: cancel}
+	session := newActiveScrapeSession(job.ID, ctx, ctrl, workers, items, preferredSources, scrapeFields)
+	m.activeScrape = session
+	m.controls[job.ID] = ctrl
+	m.mu.Unlock()
+
 	logger.Module("jobs").Info("启动批量刮削任务",
 		"job_id", job.ID,
 		"title", job.Title,
@@ -163,13 +322,8 @@ func (m *Manager) StartScrapeJob(title string, trackIDs []string, preferredSourc
 		"delay_ms", settings.ScrapeDelayMs,
 		"max_retries", settings.ScrapeMaxRetries,
 		"sources", preferredSources,
+		"fields", scrapeFields,
 	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	ctrl := &activeControl{cancelFn: cancel}
-	m.mu.Lock()
-	m.controls[job.ID] = ctrl
-	m.mu.Unlock()
 
 	m.Publish(model.SSEEvent{
 		Type:    "job_update",
@@ -185,7 +339,7 @@ func (m *Manager) StartScrapeJob(title string, trackIDs []string, preferredSourc
 		},
 	})
 
-	go m.runJob(ctx, job.ID, items, preferredSources, ctrl)
+	go m.runScrapeSession(session)
 	return job, nil
 }
 
@@ -294,12 +448,24 @@ func (m *Manager) ResumeJob(jobID string) (model.BatchJob, error) {
 }
 
 func (m *Manager) CancelJob(jobID string) (model.BatchJob, error) {
-	m.mu.RLock()
+	m.mu.Lock()
 	ctrl := m.controls[jobID]
-	m.mu.RUnlock()
+	var sess *activeScrapeSession
+	if m.activeScrape != nil && m.activeScrape.jobID == jobID {
+		sess = m.activeScrape
+		m.activeScrape = nil
+	}
+	m.mu.Unlock()
+
 	if ctrl != nil {
 		ctrl.Resume()
 		ctrl.cancelFn()
+	}
+	if sess != nil {
+		sess.mu.Lock()
+		sess.closed = true
+		sess.cond.Broadcast()
+		sess.mu.Unlock()
 	}
 	j, err := m.store.RefreshBatchJobCounts(jobID, "cancelled")
 	if err == nil {
@@ -326,51 +492,100 @@ func (m *Manager) RetryFailed(jobID string, preferredSources []string) (model.Ba
 	return m.StartScrapeJob(fmt.Sprintf("重试失败项 (%d 首)", len(failedIDs)), failedIDs, preferredSources)
 }
 
-func (m *Manager) runJob(ctx context.Context, jobID string, items []model.JobItem, preferredSources []string, ctrl *activeControl) {
+func (m *Manager) popNextScrapeTask(s *activeScrapeSession) (queuedTask, bool) {
+	for {
+		if err := s.ctrl.WaitIfPaused(s.ctx); err != nil {
+			return queuedTask{}, false
+		}
+		if s.ctx.Err() != nil {
+			return queuedTask{}, false
+		}
+
+		s.mu.Lock()
+		if s.closed || s.ctx.Err() != nil {
+			s.mu.Unlock()
+			return queuedTask{}, false
+		}
+		if len(s.pending) > 0 {
+			task := s.pending[0]
+			s.pending = s.pending[1:]
+			s.inFlight++
+			s.mu.Unlock()
+			return task, true
+		}
+		if s.inFlight > 0 {
+			s.cond.Wait()
+			s.mu.Unlock()
+			continue
+		}
+		// Queue looks completely drained & no workers in-flight; acquire locks in canonical order (m.mu -> s.mu)
+		// to atomically close session if nothing was appended in the meantime.
+		s.mu.Unlock()
+
+		m.mu.Lock()
+		s.mu.Lock()
+		if len(s.pending) == 0 && s.inFlight == 0 {
+			s.closed = true
+			if m.activeScrape == s {
+				m.activeScrape = nil
+			}
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			m.mu.Unlock()
+			return queuedTask{}, false
+		}
+		s.mu.Unlock()
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) runScrapeSession(s *activeScrapeSession) {
 	defer func() {
 		m.mu.Lock()
-		delete(m.controls, jobID)
+		delete(m.controls, s.jobID)
+		if m.activeScrape == s {
+			m.activeScrape = nil
+		}
 		m.mu.Unlock()
+		s.mu.Lock()
+		s.closed = true
+		s.cond.Broadcast()
+		s.mu.Unlock()
 	}()
 
-	settings, _ := m.store.GetSettings()
-	queue := make(chan model.JobItem, len(items))
-	for _, it := range items {
-		queue <- it
-	}
-	close(queue)
-
 	var wg sync.WaitGroup
-	workers := m.effectiveWorkers(settings)
-	if len(items) < workers {
-		workers = len(items)
+	workers := s.workers
+	if workers < 1 {
+		workers = 1
 	}
 
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for it := range queue {
-				if err := ctrl.WaitIfPaused(ctx); err != nil {
+			for {
+				task, ok := m.popNextScrapeTask(s)
+				if !ok {
 					return
 				}
-				if ctx.Err() != nil {
-					return
-				}
-				m.processItem(ctx, jobID, it, settings, preferredSources)
+				settings, _ := m.store.GetSettings()
+				m.processItem(s.ctx, s.jobID, task.item, settings, task.preferredSources, task.scrapeFields)
+				s.mu.Lock()
+				delete(s.active, task.item.TrackID)
+				s.inFlight--
+				s.cond.Broadcast()
+				s.mu.Unlock()
 			}
 		}()
 	}
 
 	wg.Wait()
 
-	override := ""
-	if ctx.Err() != nil {
+	override := "completed"
+	if s.ctx.Err() != nil {
 		override = "cancelled"
-	} else {
-		override = "completed"
 	}
-	if j, err := m.store.RefreshBatchJobCounts(jobID, override); err == nil {
+	if j, err := m.store.RefreshBatchJobCounts(s.jobID, override); err == nil {
 		logger.Module("jobs").Info("批量刮削任务结束",
 			"job_id", j.ID,
 			"status", j.Status,
@@ -379,10 +594,10 @@ func (m *Manager) runJob(ctx context.Context, jobID string, items []model.JobIte
 			"review", j.ReviewCount,
 			"failed", j.FailedCount,
 		)
-		m.Publish(model.SSEEvent{Type: "job_update", JobID: jobID, Payload: j})
+		m.Publish(model.SSEEvent{Type: "job_update", JobID: s.jobID, Payload: j})
 		m.Publish(model.SSEEvent{
 			Type:  "log",
-			JobID: jobID,
+			JobID: s.jobID,
 			Payload: map[string]any{
 				"level":   "info",
 				"message": fmt.Sprintf("批次结束：暂存 %d · 待审 %d · 失败 %d", j.StagedCount, j.ReviewCount, j.FailedCount),
@@ -391,7 +606,7 @@ func (m *Manager) runJob(ctx context.Context, jobID string, items []model.JobIte
 	}
 }
 
-func (m *Manager) processItem(ctx context.Context, jobID string, it model.JobItem, settings model.AppSettings, preferredSources []string) {
+func (m *Manager) processItem(ctx context.Context, jobID string, it model.JobItem, settings model.AppSettings, preferredSources []string, scrapeFields []string) {
 	tr, err := m.store.GetTrack(it.TrackID)
 	if err != nil || tr == nil {
 		it.Status = "failed"
@@ -417,7 +632,7 @@ func (m *Manager) processItem(ctx context.Context, jobID string, it model.JobIte
 	trackCtx, cancel := context.WithTimeout(ctx, m.effectiveTrackTimeout(settings))
 	defer cancel()
 
-	outcome := m.engine.ScrapeTrack(trackCtx, *tr, settings, preferredSources, func(stage string, traces []model.SourceTrace) {
+	outcome := m.engine.ScrapeTrack(trackCtx, *tr, settings, preferredSources, scrapeFields, func(stage string, traces []model.SourceTrace) {
 		it.Stage = stage
 		it.Traces = traces
 		_ = m.store.UpdateJobItem(it)
@@ -453,13 +668,8 @@ func (m *Manager) processItem(ctx context.Context, jobID string, it model.JobIte
 	case "staged":
 		it.Stage = fmt.Sprintf("已暂存 (%d%%)", outcome.Confidence)
 		if outcome.Best != nil {
-			_ = m.store.UpsertStagedChange(model.StagedChange{
-				TrackID:       tr.ID,
-				Source:        outcome.Best.Source,
-				Confidence:    outcome.Confidence,
-				Proposed:      outcome.Best.Tags,
-				CoverTempBlob: coverBlob,
-			})
+			staged := buildStagedFromScrape(*tr, *outcome.Best, outcome.Confidence, coverBlob, scrapeFields)
+			_ = m.store.UpsertStagedChange(staged)
 		}
 		_ = m.store.UpdateTrackStatus(tr.ID, "staged", it.Stage, "", "", outcome.Confidence)
 		jobLog.Info("单曲刮削已暂存", "file", tr.FileName, "confidence", outcome.Confidence, "source", outcome.Best.Source, "elapsed_ms", elapsedMs)
@@ -514,6 +724,121 @@ func (m *Manager) processItem(ctx context.Context, jobID string, it model.JobIte
 			JobID:   jobID,
 			Payload: j,
 		})
+	}
+}
+
+var allScrapeFieldKeys = []string{
+	"title", "artist", "album", "album_artist",
+	"year", "track_number", "disc_number", "genre",
+	"lyrics", "cover",
+}
+
+// buildStagedFromScrape merges scraped candidate fields into a StagedChange.
+// When scrapeFields is empty (full scrape), all fields are accepted;
+// when specific scrapeFields are selected, only those fields are overwritten & accepted,
+// preserving existing track tags (and any prior staged edits on other fields).
+func buildStagedFromScrape(tr model.Track, best model.Candidate, confidence int, coverBlob string, scrapeFields []string) model.StagedChange {
+	if len(scrapeFields) == 0 {
+		return model.StagedChange{
+			TrackID:       tr.ID,
+			Source:        best.Source,
+			Confidence:    confidence,
+			Proposed:      best.Tags,
+			CoverTempBlob: coverBlob,
+		}
+	}
+
+	want := make(map[string]bool, len(scrapeFields))
+	for _, f := range scrapeFields {
+		want[strings.TrimSpace(strings.ToLower(f))] = true
+	}
+
+	// Start from existing track values (or existing staged values if already staged)
+	prop := model.TagFields{
+		Title:       tr.Title,
+		Artist:      tr.Artist,
+		Album:       tr.Album,
+		AlbumArtist: tr.AlbumArtist,
+		Year:        tr.Year,
+		TrackNumber: tr.TrackNumber,
+		DiscNumber:  tr.DiscNumber,
+		Genre:       tr.Genre,
+		Lyrics:      tr.Lyrics,
+	}
+	acc := make(model.FieldAcceptance, len(allScrapeFieldKeys))
+	for _, k := range allScrapeFieldKeys {
+		acc[k] = false
+	}
+	finalCoverBlob := ""
+	targetFileName := ""
+	targetRelPath := ""
+
+	if tr.Staged != nil {
+		prop = tr.Staged.Proposed
+		if tr.Staged.AcceptedFields != nil {
+			for k, v := range tr.Staged.AcceptedFields {
+				acc[k] = v
+			}
+		}
+		finalCoverBlob = tr.Staged.CoverTempBlob
+		targetFileName = tr.Staged.TargetFileName
+		targetRelPath = tr.Staged.TargetRelPath
+	}
+
+	if want["title"] {
+		prop.Title = best.Tags.Title
+		acc["title"] = true
+	}
+	if want["artist"] {
+		prop.Artist = best.Tags.Artist
+		acc["artist"] = true
+	}
+	if want["album"] {
+		prop.Album = best.Tags.Album
+		acc["album"] = true
+	}
+	if want["album_artist"] {
+		prop.AlbumArtist = best.Tags.AlbumArtist
+		acc["album_artist"] = true
+	}
+	if want["year"] {
+		prop.Year = best.Tags.Year
+		acc["year"] = true
+	}
+	if want["track_number"] {
+		prop.TrackNumber = best.Tags.TrackNumber
+		acc["track_number"] = true
+	}
+	if want["disc_number"] {
+		prop.DiscNumber = best.Tags.DiscNumber
+		acc["disc_number"] = true
+	}
+	if want["genre"] {
+		prop.Genre = best.Tags.Genre
+		acc["genre"] = true
+	}
+	if want["lyrics"] {
+		prop.Lyrics = best.Tags.Lyrics
+		acc["lyrics"] = true
+	}
+	if want["cover"] {
+		if coverBlob != "" {
+			finalCoverBlob = coverBlob
+			prop.CoverURL = best.Tags.CoverURL
+			prop.CoverInfo = best.Tags.CoverInfo
+			acc["cover"] = true
+		}
+	}
+
+	return model.StagedChange{
+		TrackID:        tr.ID,
+		Source:         best.Source,
+		Confidence:     confidence,
+		Proposed:       prop,
+		AcceptedFields: acc,
+		CoverTempBlob:  finalCoverBlob,
+		TargetFileName: targetFileName,
+		TargetRelPath:  targetRelPath,
 	}
 }
 
@@ -648,6 +973,26 @@ func (m *Manager) processAIReviewItem(
 		})
 	} else if analysis.RecommendedCandidateIdx >= 0 && analysis.RecommendedCandidateIdx < len(it.Candidates) && analysis.Confidence >= minConfidence {
 		chosen := it.Candidates[analysis.RecommendedCandidateIdx]
+		origCandArtist := chosen.Tags.Artist
+		// Overlay AI's Simplified Chinese normalized fields so Traditional Chinese candidates (e.g. MusicBrainz)
+		// don't overwrite Simplified Chinese tags
+		if s := strings.TrimSpace(analysis.SuggestedTitle); s != "" {
+			chosen.Tags.Title = s
+		}
+		if s := strings.TrimSpace(analysis.SuggestedArtist); s != "" {
+			chosen.Tags.Artist = s
+			if chosen.Tags.AlbumArtist == "" || chosen.Tags.AlbumArtist == origCandArtist {
+				chosen.Tags.AlbumArtist = s
+			}
+		}
+		if s := strings.TrimSpace(analysis.SuggestedAlbum); s != "" {
+			chosen.Tags.Album = s
+		}
+		if s := strings.TrimSpace(analysis.SuggestedGenre); s != "" {
+			chosen.Tags.Genre = s
+		} else if chosen.Tags.Genre == "" && tr.Genre != "" {
+			chosen.Tags.Genre = tr.Genre
+		}
 		if strings.TrimSpace(chosen.Tags.Lyrics) == "" {
 			lCtx, lCancel := context.WithTimeout(ctx, 14*time.Second)
 			lrc, lTraces := m.engine.FetchLyricsForCandidate(lCtx, *tr, &chosen, settings)

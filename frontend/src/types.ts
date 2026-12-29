@@ -139,6 +139,8 @@ export interface BatchJob {
   staged_count: number;
   review_count: number;
   failed_count: number;
+  appended?: boolean;
+  added_count?: number;
   created_at: string;
   updated_at: string;
 }

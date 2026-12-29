@@ -141,7 +141,35 @@ func (e *Engine) FetchLyricsForCandidate(ctx context.Context, track model.Track,
 	return "", traces
 }
 
-func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings model.AppSettings, preferredSources []string, onStage StageCallback) ScrapeOutcome {
+func makeFieldSet(fields []string) map[string]bool {
+	if len(fields) == 0 {
+		return nil // nil means all fields enabled
+	}
+	m := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(strings.ToLower(f))
+		if f != "" {
+			m[f] = true
+		}
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+func wantField(set map[string]bool, field string) bool {
+	if set == nil {
+		return true
+	}
+	return set[field]
+}
+
+func isLyricsOnlyFields(set map[string]bool) bool {
+	return set != nil && len(set) == 1 && set["lyrics"]
+}
+
+func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings model.AppSettings, preferredSources []string, scrapeFields []string, onStage StageCallback) ScrapeOutcome {
 	e.ApplySettings(settings)
 	e.mu.RLock()
 	sourcesMap := e.sources
@@ -149,6 +177,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	lrclib := e.lrclib
 	e.mu.RUnlock()
 
+	fieldSet := makeFieldSet(scrapeFields)
 	q := ParseQueryFromTrack(track)
 	isMismatch, mismatchDetail := DetectFilenameTagMismatch(track.FileName, track.Title, track.Artist)
 	traces := make([]model.SourceTrace, 0, 8)
@@ -156,6 +185,69 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 		if onStage != nil {
 			cp := append([]model.SourceTrace(nil), traces...)
 			onStage(stage, cp)
+		}
+	}
+
+	// Fast surgical path: when user explicitly chose ONLY "lyrics", query lyrics sources directly
+	// without hitting Apple Music / MusicBrainz / QQ Music or downloading covers.
+	if isLyricsOnlyFields(fieldSet) {
+		emit("定向检索同步 LRC 歌词")
+		lyricsTimeout := time.Duration(12+settings.ScrapeMaxRetries*5) * time.Second
+		var lyrics string
+		var lrcSource string
+		if netease != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := netease.FetchLyrics(lCtx, q, nil, settings.WriteLrcTrans)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+				lrcSource = "网易云歌词"
+			}
+		}
+		if lyrics == "" && lrclib != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := lrclib.FetchLyrics(lCtx, q, nil, false)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+				lrcSource = "LRCLIB 歌词"
+			}
+		}
+		if strings.TrimSpace(lyrics) == "" {
+			return ScrapeOutcome{
+				Status:       "failed",
+				ErrorCode:    "NO_MATCH",
+				ErrorMessage: "未从网易云或 LRCLIB 找到匹配歌词",
+				RawLog:       collectRawLogs(traces),
+				Traces:       traces,
+				Candidates:   []model.Candidate{},
+			}
+		}
+		best := model.Candidate{
+			ID:         "lyrics:" + track.ID,
+			Label:      fmt.Sprintf("%s - %s (仅歌词)", track.Artist, track.Title),
+			Source:     lrcSource,
+			Confidence: 95,
+			Tags: model.TagFields{
+				Title:       track.Title,
+				Artist:      track.Artist,
+				Album:       track.Album,
+				AlbumArtist: track.AlbumArtist,
+				Year:        track.Year,
+				TrackNumber: track.TrackNumber,
+				DiscNumber:  track.DiscNumber,
+				Genre:       track.Genre,
+				Lyrics:      lyrics,
+			},
+		}
+		return ScrapeOutcome{
+			Status:     "staged",
+			Confidence: 95,
+			Traces:     traces,
+			Candidates: []model.Candidate{best},
+			Best:       &best,
 		}
 	}
 
@@ -328,37 +420,39 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	emit("字段级融合（高分封面与发行信息）")
 	fused := fuseFields(best, allCands)
 
-	// Fetch lyrics (Netease first for Chinese/bilingual, fallback LRCLIB)
-	emit("拉取同步 LRC 歌词")
+	// Fetch lyrics only when lyrics field is requested
 	var lyrics string
-	lyricsTimeout := time.Duration(10+settings.ScrapeMaxRetries*4) * time.Second
-	if netease != nil {
-		lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-		lrc, lTrace := netease.FetchLyrics(lCtx, q, &fused, settings.WriteLrcTrans)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			lyrics = lrc
+	if wantField(fieldSet, "lyrics") {
+		emit("拉取同步 LRC 歌词")
+		lyricsTimeout := time.Duration(10+settings.ScrapeMaxRetries*4) * time.Second
+		if netease != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := netease.FetchLyrics(lCtx, q, &fused, settings.WriteLrcTrans)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+			}
 		}
-	}
-	if lyrics == "" && lrclib != nil {
-		lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
-		lrc, lTrace := lrclib.FetchLyrics(lCtx, q, &fused, false)
-		cancel()
-		traces = append(traces, lTrace)
-		if lrc != "" {
-			lyrics = lrc
+		if lyrics == "" && lrclib != nil {
+			lCtx, cancel := context.WithTimeout(ctx, lyricsTimeout)
+			lrc, lTrace := lrclib.FetchLyrics(lCtx, q, &fused, false)
+			cancel()
+			traces = append(traces, lTrace)
+			if lrc != "" {
+				lyrics = lrc
+			}
 		}
-	}
-	if lyrics != "" {
-		fused.Tags.Lyrics = lyrics
-		deduped[0].Tags.Lyrics = lyrics
+		if lyrics != "" {
+			fused.Tags.Lyrics = lyrics
+			deduped[0].Tags.Lyrics = lyrics
+		}
 	}
 
-	// Download & verify cover art dimensions
+	// Download & verify cover art dimensions only when cover field is requested
 	var coverBytes []byte
 	var coverInfo string
-	if fused.CoverURL != "" {
+	if wantField(fieldSet, "cover") && fused.CoverURL != "" {
 		emit("下载并校验封面画质")
 		cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		imgBytes, info, cTrace := e.DownloadCover(cCtx, fused.CoverURL, settings.MinCoverSize)
@@ -373,6 +467,19 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 	}
 
 	deduped[0] = fused
+
+	// If user explicitly asked ONLY for cover and none could be downloaded, report clearly instead of staging a no-op
+	if fieldSet != nil && len(fieldSet) == 1 && fieldSet["cover"] && len(coverBytes) == 0 {
+		return ScrapeOutcome{
+			Status:       "failed",
+			Confidence:   fused.Confidence,
+			ErrorCode:    "NO_MATCH",
+			ErrorMessage: "已匹配到曲目但未能下载到可用封面，可手动上传封面或贴链接抓取",
+			RawLog:       collectRawLogs(traces),
+			Traces:       traces,
+			Candidates:   deduped,
+		}
+	}
 
 	// Evaluate confidence & conflict detection
 	thresh := settings.AutoStageThresh

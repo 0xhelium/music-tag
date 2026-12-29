@@ -1663,3 +1663,204 @@ export function LogViewerModal({
     </dialog>
   );
 }
+
+const SCRAPE_FIELD_ITEMS: { key: string; label: string; group: 'meta' | 'media' }[] = [
+  { key: 'title', label: '歌名', group: 'meta' },
+  { key: 'artist', label: '艺人', group: 'meta' },
+  { key: 'album', label: '专辑', group: 'meta' },
+  { key: 'album_artist', label: '专辑艺人', group: 'meta' },
+  { key: 'year', label: '年份', group: 'meta' },
+  { key: 'track_number', label: '音轨号', group: 'meta' },
+  { key: 'disc_number', label: '碟片号', group: 'meta' },
+  { key: 'genre', label: '流派', group: 'meta' },
+  { key: 'cover', label: '高清封面', group: 'media' },
+  { key: 'lyrics', label: '同步 LRC 歌词', group: 'media' },
+];
+
+const ALL_SCRAPE_FIELDS = SCRAPE_FIELD_ITEMS.map((i) => i.key);
+const META_ONLY_FIELDS = SCRAPE_FIELD_ITEMS.filter((i) => i.group === 'meta').map((i) => i.key);
+
+export function ScrapeConfirmModal({
+  open,
+  onClose,
+  selectedCount,
+  isQueueActive,
+  onConfirm,
+}: {
+  open: boolean;
+  onClose: () => void;
+  selectedCount: number;
+  isQueueActive: boolean;
+  onConfirm: (fields: string[]) => Promise<void> | void;
+}) {
+  const ref = useModalDialog(open, onClose);
+  const [checked, setChecked] = useState<Set<string>>(() => new Set(ALL_SCRAPE_FIELDS));
+  const [submitting, setSubmitting] = useState(false);
+
+  // Always default to all items checked when opened
+  useEffect(() => {
+    if (open) {
+      setChecked(new Set(ALL_SCRAPE_FIELDS));
+      setSubmitting(false);
+    }
+  }, [open]);
+
+  const toggle = (key: string) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const applyPreset = (keys: string[]) => {
+    setChecked(new Set(keys));
+  };
+
+  const allChecked = checked.size === ALL_SCRAPE_FIELDS.length;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (checked.size === 0) return;
+    setSubmitting(true);
+    try {
+      // Pass empty array for full scrape (keeps default behavior) or explicit list for selective scrape
+      const fields = allChecked ? [] : ALL_SCRAPE_FIELDS.filter((k) => checked.has(k));
+      await onConfirm(fields);
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="scrape-confirm-title"
+      className="m-auto w-full max-w-[calc(100vw-1.5rem)] sm:max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 text-zinc-100 p-0 shadow-2xl"
+    >
+      <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between">
+        <div>
+          <h1 id="scrape-confirm-title" className="text-sm font-semibold">
+            确认批量刮削 ({selectedCount} 首曲目)
+          </h1>
+          <p className="text-[11px] text-zinc-400 mt-0.5">
+            选择需要刮削并写入暂存区的项目，未勾选字段将保持原值不变
+          </p>
+        </div>
+        <form method="dialog">
+          <button type="submit" aria-label="关闭" className="p-1 rounded-lg text-zinc-400 hover:bg-zinc-800 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </form>
+      </div>
+
+      <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+        {isQueueActive && (
+          <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-[11px] text-indigo-200 leading-relaxed">
+            当前已有刮削任务正在执行中，确认后将自动去重并追加到现有队列末尾，无需等待当前批次结束。
+          </div>
+        )}
+
+        {/* Quick Presets */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-zinc-400">快捷选择</div>
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { label: '全部项目', keys: ALL_SCRAPE_FIELDS },
+              { label: '仅补封面', keys: ['cover'] },
+              { label: '仅补歌词', keys: ['lyrics'] },
+              { label: '封面 + 歌词', keys: ['cover', 'lyrics'] },
+              { label: '仅基础标签', keys: META_ONLY_FIELDS },
+            ].map((preset) => {
+              const isMatch =
+                preset.keys.length === checked.size && preset.keys.every((k) => checked.has(k));
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => applyPreset(preset.keys)}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition cursor-pointer ${
+                    isMatch
+                      ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                      : 'border-zinc-800 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Field Checkboxes */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-zinc-400">刮削项目明细（已选 {checked.size}/{ALL_SCRAPE_FIELDS.length}）</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => applyPreset(ALL_SCRAPE_FIELDS)}
+                className="text-indigo-400 hover:underline cursor-pointer"
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                onClick={() => setChecked(new Set())}
+                className="text-zinc-400 hover:text-zinc-200 hover:underline cursor-pointer"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {SCRAPE_FIELD_ITEMS.map((item) => {
+              const isOn = checked.has(item.key);
+              return (
+                <label
+                  key={item.key}
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition ${
+                    isOn
+                      ? 'border-indigo-500/50 bg-indigo-500/10 text-zinc-100'
+                      : 'border-zinc-800 bg-zinc-950/50 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={isOn}
+                    onChange={() => toggle(item.key)}
+                    className="accent-indigo-500"
+                  />
+                  <span className="truncate">{item.label}</span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-800">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 rounded-lg border border-zinc-700 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            disabled={submitting || checked.size === 0 || selectedCount === 0}
+            className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium cursor-pointer"
+          >
+            {submitting
+              ? '提交中...'
+              : isQueueActive
+                ? `追加到队列 (${selectedCount} 首)`
+                : `开始刮削 (${selectedCount} 首)`}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

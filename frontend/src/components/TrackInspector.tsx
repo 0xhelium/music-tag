@@ -75,6 +75,7 @@ export function TrackInspector({
   const [showLyrics, setShowLyrics] = useState(false);
   const [showTraces, setShowTraces] = useState(true);
   const [coverBust, setCoverBust] = useState(0);
+  const [stagedCoverBroken, setStagedCoverBroken] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiResult, setAiResult] = useState<AIAnalysis | null>(null);
@@ -127,6 +128,7 @@ export function TrackInspector({
     setSelectedCandIdx(0);
     setShowRawLog(false);
     setAiResult(null);
+    setStagedCoverBroken(false);
     setCoverBust((v) => v + 1);
   }, [track?.id, track?.staged?.updated_at, track?.updated_at]);
 
@@ -193,11 +195,16 @@ export function TrackInspector({
         ? candidates[aiResult.recommended_candidate_idx]
         : null;
 
+    const candAlbumArtist =
+      pickedCand?.tags.album_artist && pickedCand.tags.album_artist !== pickedCand.tags.artist
+        ? pickedCand.tags.album_artist
+        : '';
+
     const proposed: TagFields = {
       title: aiResult.suggested_title || pickedCand?.tags.title || draft.title,
       artist: aiResult.suggested_artist || pickedCand?.tags.artist || draft.artist,
       album: aiResult.suggested_album || pickedCand?.tags.album || draft.album,
-      album_artist: pickedCand?.tags.album_artist || aiResult.suggested_artist || draft.album_artist,
+      album_artist: candAlbumArtist || aiResult.suggested_artist || pickedCand?.tags.album_artist || draft.album_artist,
       year: pickedCand?.tags.year || draft.year,
       track_number: pickedCand?.tags.track_number || draft.track_number,
       disc_number: pickedCand?.tags.disc_number || draft.disc_number,
@@ -766,9 +773,10 @@ export function TrackInspector({
           <div className="flex items-center gap-2.5 p-2 rounded-lg bg-zinc-950/60 border border-zinc-800/80">
             <button
               type="button"
-              disabled={!stagedCoverSrc}
+              disabled={!stagedCoverSrc || stagedCoverBroken}
               onClick={() =>
                 stagedCoverSrc &&
+                !stagedCoverBroken &&
                 setLightbox({
                   title: `${track.staged ? '暂存新封面' : '候选封面预览'} · ${draft.album || draft.title || track.file_name}`,
                   url: stagedCoverSrc,
@@ -776,13 +784,14 @@ export function TrackInspector({
                 })
               }
               className="w-14 h-14 rounded-md bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0 flex items-center justify-center relative group disabled:cursor-default cursor-pointer"
-              title={stagedCoverSrc ? '点击放大预览新封面' : '无新封面'}
+              title={stagedCoverSrc && !stagedCoverBroken ? '点击放大预览新封面' : '无新封面'}
             >
-              {stagedCoverSrc ? (
+              {stagedCoverSrc && !stagedCoverBroken ? (
                 <>
                   <img
                     src={stagedCoverSrc}
                     alt="暂存新封面"
+                    onError={() => setStagedCoverBroken(true)}
                     className="w-full h-full object-cover"
                   />
                   <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">

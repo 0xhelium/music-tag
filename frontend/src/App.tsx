@@ -35,7 +35,7 @@ import { ArtistHeaderCard } from './components/ArtistHeaderCard';
 import { AuthGate } from './components/AuthGate';
 import { BrowseSidebar } from './components/BrowseSidebar';
 import { LiveTaskBar } from './components/LiveTaskBar';
-import { AccountModal, BatchEditModal, LibraryModal, LogViewerModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
+import { AccountModal, BatchEditModal, LibraryModal, LogViewerModal, ScrapeConfirmModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
 import { OrganizeModal } from './components/OrganizeModal';
 import { TrackInspector } from './components/TrackInspector';
 import { useTheme } from './theme';
@@ -93,6 +93,7 @@ export function App() {
 
   const [showLibrary, setShowLibrary] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
+  const [showScrapeConfirm, setShowScrapeConfirm] = useState(false);
   const [showBatchEdit, setShowBatchEdit] = useState(false);
   const [showOrganize, setShowOrganize] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -215,6 +216,15 @@ export function App() {
   // SSE live updates — never forces leaving the main workbench!
   useEffect(() => {
     if (!isAuthed) return;
+    let refreshTimer: number | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer !== null) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        fetchTracks();
+      }, 500);
+    };
+
     const es = new EventSource('/api/events');
     es.onmessage = (ev) => {
       try {
@@ -244,7 +254,7 @@ export function App() {
                 : t
             )
           );
-          // If finished staging, fetch full track so Diff/cover shows up immediately in inspector
+          // If finished staging/review/failed, fetch full track and debounce-refresh sidebar stats & active filter view
           if (item.status === 'staged' || item.status === 'review' || item.status === 'failed') {
             api
               .getTrack(item.track_id)
@@ -252,6 +262,7 @@ export function App() {
                 setTracks((prev) => prev.map((t) => (t.id === full.id ? full : t)));
               })
               .catch(() => {});
+            scheduleRefresh();
           }
         } else if (msg.type === 'log' && msg.payload) {
           const ts = new Date(msg.timestamp || Date.now()).toLocaleTimeString('zh-CN', { hour12: false });
@@ -277,7 +288,10 @@ export function App() {
         // ignore malformed ping
       }
     };
-    return () => es.close();
+    return () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      es.close();
+    };
   }, [isAuthed, fetchTracks]);
 
   const activeTrack = useMemo(
@@ -358,17 +372,25 @@ export function App() {
     });
   };
 
-  const handleStartScrape = async (ids?: string[], sources?: string[]) => {
+  const handleStartScrape = async (ids?: string[], sources?: string[], fields?: string[]) => {
     const targetIds = ids && ids.length > 0 ? ids : Array.from(selectedIds);
     if (targetIds.length === 0) {
       notify('请先勾选至少一首曲目', 'error');
       return;
     }
     try {
-      const job = await api.startScrape(targetIds, sources);
+      const job = await api.startScrape(targetIds, sources, undefined, fields);
       setDismissedJobId(null);
       setActiveJob(job);
-      notify(`已启动刮削任务（共 ${job.total} 首），进度将原地实时刷新`, 'info');
+      if (job.appended) {
+        if ((job.added_count ?? 0) === 0) {
+          notify('选中的曲目已在当前刮削队列中', 'info');
+        } else {
+          notify(`已将 ${job.added_count} 首曲目追加到当前刮削队列（队列共 ${job.total} 首）`, 'info');
+        }
+      } else {
+        notify(`已启动刮削任务（共 ${job.total} 首），进度将原地实时刷新`, 'info');
+      }
     } catch (err: any) {
       notify(err.message || '启动刮削失败', 'error');
     }
@@ -556,7 +578,7 @@ export function App() {
           <div className="hidden md:flex flex-wrap items-center gap-1.5 xl:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => handleStartScrape()}
+              onClick={() => setShowScrapeConfirm(true)}
               disabled={selectedIds.size === 0}
               className="inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white transition cursor-pointer"
             >
@@ -704,7 +726,7 @@ export function App() {
           <div className="flex md:hidden items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-0.5">
             <button
               type="button"
-              onClick={() => handleStartScrape()}
+              onClick={() => setShowScrapeConfirm(true)}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 text-white shrink-0 cursor-pointer"
             >
               <Play className="w-3 h-3 fill-current" /> 刮削 ({selectedIds.size})
@@ -1246,6 +1268,13 @@ export function App() {
         onUploaded={fetchTracks}
         onNotify={notify}
       />
+      <ScrapeConfirmModal
+        open={showScrapeConfirm}
+        onClose={() => setShowScrapeConfirm(false)}
+        selectedCount={selectedIds.size}
+        isQueueActive={Boolean(activeJob && (activeJob.status === 'running' || activeJob.status === 'paused'))}
+        onConfirm={(fields) => handleStartScrape(undefined, undefined, fields)}
+      />
       <BatchEditModal
         open={showBatchEdit}
         onClose={() => setShowBatchEdit(false)}
@@ -1312,7 +1341,7 @@ export function App() {
             disabled={selectedIds.size === 0}
             onClick={() => {
               setShowMobileActions(false);
-              handleStartScrape();
+              setShowScrapeConfirm(true);
             }}
             className="flex items-center gap-2 p-2.5 rounded-xl bg-indigo-600 disabled:opacity-40 text-white font-medium cursor-pointer"
           >

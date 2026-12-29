@@ -1161,13 +1161,14 @@ func (s *Server) handleStartScrape(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TrackIDs []string `json:"track_ids"`
 		Sources  []string `json:"sources"`
+		Fields   []string `json:"fields"`
 		Title    string   `json:"title"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	job, err := s.jobs.StartScrapeJob(body.Title, body.TrackIDs, body.Sources)
+	job, err := s.jobs.StartScrapeJob(body.Title, body.TrackIDs, body.Sources, body.Fields...)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

@@ -149,10 +149,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  startScrape: (track_ids: string[], sources?: string[], title?: string) =>
+  startScrape: (track_ids: string[], sources?: string[], title?: string, fields?: string[]) =>
     request<BatchJob>('/api/jobs/scrape', {
       method: 'POST',
-      body: JSON.stringify({ track_ids, sources, title }),
+      body: JSON.stringify({ track_ids, sources, title, fields }),
     }),
   startAIReview: (track_ids?: string[], min_confidence?: number) =>
     request<BatchJob>('/api/jobs/ai-review', {

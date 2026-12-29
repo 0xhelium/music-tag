@@ -127,12 +127,16 @@ func AnalyzeTrackWithAI(
    - "tags_wrong": 内嵌标签脏乱或错误，文件名/目录和候选更可信；
    - "both_dirty": 文件名和标签都有脏词/拼音/错别字，需要清洗后重新检索；
    - "consistent": 两者一致，仅作规范化建议。
-2. 严禁凭空编造年份或专辑名；如提供了 scraped_candidates，优先结合实际 duration_ms（时长吻合者优先）从中选出最佳候选 idx（无合适候选则填 -1）。
-3. 给出简洁中文 reason、建议的 clean title / artist / album / genre（常见流派如 华语流行/粤语流行/摇滚/民谣/ACG/纯音乐/Pop/Rock），以及建议规范文件名 suggested_file_name（不含扩展名）。
+2. 【强制简体中文规范】严禁使用任何繁体中文（Traditional Chinese）！所有中文输出字段（reason、suggested_title、suggested_artist、suggested_album、suggested_genre、suggested_file_name）必须统一使用中国大陆标准简体中文（例如必须写「周杰伦」「十一月的肖邦」「叶惠美」「专辑」，严禁出现「周杰倫」「蕭邦」「葉惠美」「專輯」等繁体字；英文、日文、韩文原名保持原样）。
+3. 严禁凭空编造年份或专辑名；如提供了 scraped_candidates：
+   - 优先结合实际 duration_ms（时长吻合者优先）从中选出最佳候选 idx（无合适候选则填 -1）；
+   - 在时长和版本都匹配的前提下，优先选择简体中文候选（如网易云音乐/QQ音乐），不要把原本的简体中文切换成繁体中文；
+   - 如果唯一或最佳匹配的候选本身是繁体中文（如 MusicBrainz / Apple Music 港台版），仍可选中该 idx，但必须在 suggested_title / suggested_artist / suggested_album 中将其转换为标准简体中文输出。
+4. 给出简洁简体中文 reason、建议的 clean title / artist / album / genre（常见流派如 华语流行/粤语流行/摇滚/民谣/ACG/纯音乐/Pop/Rock），以及建议规范文件名 suggested_file_name（不含扩展名，且不能包含繁体字）。
 请严格只输出一个 JSON 对象，不要包含任何解释文字或 Markdown，字段如下：
 {
   "verdict": "filename_wrong|tags_wrong|both_dirty|consistent",
-  "reason": "简明中文诊断理由",
+  "reason": "简明简体中文诊断理由",
   "suggested_title": "",
   "suggested_artist": "",
   "suggested_album": "",

@@ -346,13 +346,13 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 	case "mismatch":
 		where = append(where, "filename_mismatch = 1")
 	case "missing_cover":
-		where = append(where, "has_cover = 0")
+		where = append(where, missingCoverSQL)
 	case "low_res_cover":
 		minPx := s.lowResCoverThreshold()
-		where = append(where, "has_cover = 1 AND ((cover_width > 0 AND cover_width < ?) OR (cover_height > 0 AND cover_height < ?))")
+		where = append(where, lowResCoverSQL)
 		args = append(args, minPx, minPx)
 	case "missing_lyrics":
-		where = append(where, "has_lyrics = 0")
+		where = append(where, missingLyricsSQL)
 	}
 
 	// Structured query tokens like artist:周杰伦 missing:lyrics + free text
@@ -374,9 +374,9 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 				where = append(where, "title LIKE ?")
 				args = append(args, v)
 			case low == "missing:lyrics":
-				where = append(where, "has_lyrics = 0")
+				where = append(where, missingLyricsSQL)
 			case low == "missing:cover":
-				where = append(where, "has_cover = 0")
+				where = append(where, missingCoverSQL)
 			case strings.HasPrefix(low, "status:"):
 				where = append(where, "status = ?")
 				args = append(args, tok[len("status:"):])
@@ -399,7 +399,7 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 	}
 
 	limit := f.Limit
-	if limit <= 0 || limit > 2000 {
+	if limit <= 0 || limit > 5000 {
 		limit = 500
 	}
 	offset := f.Offset
@@ -445,6 +445,17 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 	return tracks, total, nil
 }
 
+// Shared SQL predicates so sidebar counts (GetStats) and track list (ListTracks) always match 100%,
+// and tracks whose cover/lyrics are already resolved in staged_changes are no longer counted as missing/low-res.
+const (
+	hasStagedCoverSQL  = `EXISTS (SELECT 1 FROM staged_changes sc WHERE sc.track_id = tracks.id AND sc.cover_temp_blob != '')`
+	hasStagedLyricsSQL = `EXISTS (SELECT 1 FROM staged_changes sc WHERE sc.track_id = tracks.id AND TRIM(COALESCE(json_extract(sc.proposed_json, '$.lyrics'), '')) != '')`
+
+	missingCoverSQL  = `(has_cover = 0 AND NOT ` + hasStagedCoverSQL + `)`
+	lowResCoverSQL   = `(has_cover = 1 AND ((cover_width > 0 AND cover_width < ?) OR (cover_height > 0 AND cover_height < ?)) AND NOT ` + hasStagedCoverSQL + `)`
+	missingLyricsSQL = `(has_lyrics = 0 AND NOT ` + hasStagedLyricsSQL + `)`
+)
+
 func (s *Store) lowResCoverThreshold() int {
 	if cfg, err := s.GetSettings(); err == nil && cfg.MinCoverSize > 0 {
 		return cfg.MinCoverSize
@@ -463,9 +474,9 @@ SELECT
 	COALESCE(SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN filename_mismatch = 1 THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN has_cover = 0 THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN has_lyrics = 0 THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN has_cover = 1 AND ((cover_width > 0 AND cover_width < ?) OR (cover_height > 0 AND cover_height < ?)) THEN 1 ELSE 0 END), 0)
+	COALESCE(SUM(CASE WHEN `+missingCoverSQL+` THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN `+missingLyricsSQL+` THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN `+lowResCoverSQL+` THEN 1 ELSE 0 END), 0)
 FROM tracks`, minPx, minPx).Scan(
 		&st.Total, &st.Inbox, &st.Staged, &st.Review, &st.Failed, &st.Mismatch,
 		&st.MissingCover, &st.MissingLyrics, &st.LowResCover,

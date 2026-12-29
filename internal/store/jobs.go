@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,6 +62,51 @@ VALUES(?, ?, ?, ?, ?, 0, '', '', '', '', '[]', '[]', ?)`,
 		return job, nil, err
 	}
 	return job, items, nil
+}
+
+// AppendJobItems pushes additional tracks into an already-active batch job queue.
+func (s *Store) AppendJobItems(jobID string, trackIDs []string) ([]model.JobItem, model.BatchJob, error) {
+	now := time.Now().UTC()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, model.BatchJob{}, err
+	}
+	defer tx.Rollback()
+
+	items := make([]model.JobItem, 0, len(trackIDs))
+	for _, tid := range trackIDs {
+		it := model.JobItem{
+			ID:         uuid.NewString(),
+			JobID:      jobID,
+			TrackID:    tid,
+			Status:     "queued",
+			Stage:      "排队等待中",
+			Traces:     []model.SourceTrace{},
+			Candidates: []model.Candidate{},
+			UpdatedAt:  now,
+		}
+		_, err = tx.Exec(`
+INSERT INTO job_items(id, job_id, track_id, status, stage, confidence, error_code, error_message, review_reason, raw_log, traces_json, candidates_json, updated_at)
+VALUES(?, ?, ?, ?, ?, 0, '', '', '', '', '[]', '[]', ?)`,
+			it.ID, it.JobID, it.TrackID, it.Status, it.Stage, it.UpdatedAt)
+		if err != nil {
+			return nil, model.BatchJob{}, err
+		}
+		_, _ = tx.Exec(`UPDATE tracks SET status = 'queued', stage_text = '排队等待中', last_error_code = '', last_error_msg = '', updated_at = ? WHERE id = ?`, now, tid)
+		items = append(items, it)
+	}
+
+	var newTotal int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM job_items WHERE job_id = ?`, jobID).Scan(&newTotal); err == nil {
+		_, _ = tx.Exec(`UPDATE batch_jobs SET title = ?, total = ?, updated_at = ? WHERE id = ?`,
+			fmt.Sprintf("批量刮削 (%d 首)", newTotal), newTotal, now, jobID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, model.BatchJob{}, err
+	}
+	job, err := s.RefreshBatchJobCounts(jobID, "")
+	return items, job, err
 }
 
 func (s *Store) UpdateJobItem(it model.JobItem) error {
