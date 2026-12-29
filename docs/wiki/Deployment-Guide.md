@@ -33,12 +33,13 @@ Windows 可执行文件建议输出为 `.\bin\tagflow.exe`。
 
 ## 二、NAS Docker Compose 部署
 
-适用于群晖（Synology）、Unraid、TrueNAS、飞牛 fnOS、极空间及任意 `amd64` / `arm64` Linux 服务器。
+适用于群晖（Synology）、Unraid、TrueNAS、飞牛 fnOS、极空间及任意 `amd64` / `arm64` Linux 服务器。  
+Docker Hub 镜像地址：[`csrocks/music-tag`](https://hub.docker.com/r/csrocks/music-tag)
 
 ```yaml
 services:
   tagflow:
-    image: 0xhelium/music-tag:latest
+    image: csrocks/music-tag:latest
     container_name: tagflow
     restart: unless-stopped
     ports:

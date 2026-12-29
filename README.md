@@ -27,12 +27,14 @@
 
 ### 方式一：NAS Docker Compose 部署（推荐，支持 `amd64` + `arm64`）
 
+Docker Hub 镜像：[`csrocks/music-tag`](https://hub.docker.com/r/csrocks/music-tag)
+
 直接创建 `docker-compose.yml`（将 `/path/to/your/music` 改为你的 NAS 音乐目录）：
 
 ```yaml
 services:
   tagflow:
-    image: 0xhelium/music-tag:latest
+    image: csrocks/music-tag:latest
     container_name: tagflow
     restart: unless-stopped
     ports:
