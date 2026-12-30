@@ -130,6 +130,7 @@ const DOWNLOAD_ERROR_LABELS: Record<string, string> = {
   ARCHIVE_FAILED: '归档失败',
   ROOT_UNAVAILABLE: '目标曲库根目录不可用',
   DOWNLOAD_FAILED: '下载失败',
+  CANCELED: '已取消',
   IO_ERROR: '磁盘读写错误',
 };
 
@@ -207,6 +208,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
   const [splitMode, setSplitMode] = useState<'auto' | 'lines'>(initialPrefs.splitMode || 'auto');
   const [text, setText] = useState('');
   const [parsing, setParsing] = useState(false);
+  const [cancelingImport, setCancelingImport] = useState(false);
   const [starting, setStarting] = useState(false);
   const [selectingFirst, setSelectingFirst] = useState(false);
 
@@ -658,6 +660,22 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
       setError(err.message || '批量采用首位候选失败');
     } finally {
       setSelectingFirst(false);
+    }
+  };
+
+  const handleCancelImport = async () => {
+    if (!activeImport || cancelingImport || !importResolving) return;
+    setCancelingImport(true);
+    setError('');
+    try {
+      const updated = await api.cancelDownloadImport(activeImport.id);
+      applyImport(updated, false, libraryMatches);
+      setImportHistory((prev) => [updated, ...prev.filter((x) => x.id !== updated.id)].slice(0, 12));
+      setNotice('已取消当前解析批次，已完成的曲目已保留，现在可以发起新的解析或换源重搜');
+    } catch (err: any) {
+      setError(err.message || '取消解析失败');
+    } finally {
+      setCancelingImport(false);
     }
   };
 
@@ -1258,7 +1276,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                   onKeyDown={(e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                       e.preventDefault();
-                      if (!parsing && previewNames.length > 0 && activeImport?.status !== 'resolving') {
+                      if (!parsing && previewNames.length > 0) {
                         handleParse();
                       }
                     }
@@ -1355,7 +1373,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                   <button
                     type="button"
                     onClick={handleParse}
-                    disabled={parsing || previewNames.length === 0 || activeImport?.status === 'resolving'}
+                    disabled={parsing || previewNames.length === 0}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white cursor-pointer"
                   >
                     {parsing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
@@ -1367,7 +1385,6 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                       <select
                         value={activeImport?.id || ''}
                         onChange={(e) => handleLoadHistoryImport(e.target.value)}
-                        disabled={importResolving}
                         className="block rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500 max-w-64"
                       >
                         <option value="">选择历史批次</option>
@@ -1398,10 +1415,22 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                     {/* Interactive Status Filter Pills */}
                     <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                       {activeImport.status === 'resolving' && (
-                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                          <Loader2 className="w-3 h-3 animate-spin" /> 解析中{' '}
-                          {activeImport.resolved_count + activeImport.ambiguous_count + activeImport.not_found_count + activeImport.failed_count}/{activeImport.total}
-                        </span>
+                        <>
+                          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                            <Loader2 className="w-3 h-3 animate-spin" /> 解析中{' '}
+                            {activeImport.resolved_count + activeImport.ambiguous_count + activeImport.not_found_count + activeImport.failed_count}/{activeImport.total}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={cancelingImport}
+                            onClick={handleCancelImport}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-rose-500/45 bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 text-rose-200 font-medium cursor-pointer"
+                            title="立即中止正在卡住或排队中的解析，保留已解析完成的曲目"
+                          >
+                            {cancelingImport ? <Loader2 className="w-3 h-3 animate-spin" /> : <X className="w-3 h-3" />}
+                            取消解析
+                          </button>
+                        </>
                       )}
                       {(
                         [

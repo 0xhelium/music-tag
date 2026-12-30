@@ -198,6 +198,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/download/imports/{id}", s.handleGetDownloadImport)
 	s.mux.HandleFunc("GET /api/download/imports/{id}/library-matches", s.handleDownloadImportLibraryMatches)
 	s.mux.HandleFunc("POST /api/download/imports/{id}/select-all-first", s.handleSelectAllFirstCandidates)
+	s.mux.HandleFunc("POST /api/download/imports/{id}/cancel", s.handleCancelDownloadImport)
 	s.mux.HandleFunc("POST /api/download/imports/{id}/items/{itemId}/select", s.handleSelectDownloadCandidate)
 	s.mux.HandleFunc("POST /api/download/imports/{id}/items/{itemId}/retry", s.handleRetryDownloadImportItem)
 	s.mux.HandleFunc("POST /api/download/jobs", s.handleCreateDownloadJob)

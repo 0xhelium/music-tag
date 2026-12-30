@@ -62,22 +62,25 @@ type Manager struct {
 	jobWake    chan struct{}
 	startOnce  sync.Once
 
-	jobCancelMu sync.Mutex
-	jobCancels  map[string]context.CancelFunc
+	jobCancelMu    sync.Mutex
+	jobCancels     map[string]context.CancelFunc
+	importCancelMu sync.Mutex
+	importCancels  map[string]context.CancelFunc
 }
 
 func NewManager(st *store.Store, gateway Gateway, events *jobs.Manager, archive ArchiveFunc) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		st:         st,
-		gateway:    gateway,
-		events:     events,
-		archive:    archive,
-		ctx:        ctx,
-		cancel:     cancel,
-		importWake: make(chan struct{}, 1),
-		jobWake:    make(chan struct{}, 1),
-		jobCancels: make(map[string]context.CancelFunc),
+		st:            st,
+		gateway:       gateway,
+		events:        events,
+		archive:       archive,
+		ctx:           ctx,
+		cancel:        cancel,
+		importWake:    make(chan struct{}, 1),
+		jobWake:       make(chan struct{}, 1),
+		jobCancels:    make(map[string]context.CancelFunc),
+		importCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -117,6 +120,28 @@ func (m *Manager) CancelJob(jobID string) {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+// CancelImport interrupts an in-flight import search call.
+func (m *Manager) CancelImport(importID string) {
+	m.importCancelMu.Lock()
+	cancel := m.importCancels[importID]
+	m.importCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Manager) setImportCancel(importID string, cancel context.CancelFunc) {
+	m.importCancelMu.Lock()
+	m.importCancels[importID] = cancel
+	m.importCancelMu.Unlock()
+}
+
+func (m *Manager) clearImportCancel(importID string) {
+	m.importCancelMu.Lock()
+	delete(m.importCancels, importID)
+	m.importCancelMu.Unlock()
 }
 
 func (m *Manager) setJobCancel(jobID string, cancel context.CancelFunc) {
@@ -204,8 +229,19 @@ func (m *Manager) importLoop() {
 
 func (m *Manager) resolveImport(imp *model.DownloadImport) {
 	log := logger.Module("download")
+	impCtx, impCancel := context.WithCancel(m.ctx)
+	m.setImportCancel(imp.ID, impCancel)
+	defer func() {
+		m.clearImportCancel(imp.ID)
+		impCancel()
+	}()
+
 	for i := range imp.Items {
-		if m.ctx.Err() != nil {
+		if impCtx.Err() != nil {
+			return
+		}
+		// Re-check persisted status in case the import was canceled before this item started
+		if latest, lErr := m.st.GetDownloadImport(imp.ID); lErr == nil && (latest == nil || latest.Status != "resolving") {
 			return
 		}
 		it := &imp.Items[i]
@@ -219,10 +255,17 @@ func (m *Manager) resolveImport(imp *model.DownloadImport) {
 		m.publishImport(imp.ID)
 
 		keyword := cleanImportKeyword(it.Keyword)
-		cands, perr := m.gateway.Search(m.ctx, imp.ProviderID, SearchRequest{Source: imp.Source, Keyword: keyword, Limit: 10, Page: 1})
+		searchCtx, searchCancel := context.WithTimeout(impCtx, 45*time.Second)
+		cands, perr := m.gateway.Search(searchCtx, imp.ProviderID, SearchRequest{Source: imp.Source, Keyword: keyword, Limit: 10, Page: 1})
+		searchCancel()
 		if m.ctx.Err() != nil {
+			// Server shutting down: return item to pending so restart recovers it
 			it.Status = "pending"
 			_ = m.st.UpdateDownloadImportItem(*it)
+			return
+		}
+		if impCtx.Err() != nil {
+			// Explicitly canceled by user: handler already updated DB status
 			return
 		}
 		if perr != nil {
@@ -253,11 +296,13 @@ func (m *Manager) resolveImport(imp *model.DownloadImport) {
 		_, _ = m.st.RefreshDownloadImportCounts(imp.ID)
 		m.publishImport(imp.ID)
 	}
-	if m.ctx.Err() == nil {
-		_, _ = m.st.RefreshDownloadImportCounts(imp.ID)
-		_ = m.st.SetDownloadImportStatus(imp.ID, "ready", "")
-		m.publishImport(imp.ID)
-		log.Info("歌名批量解析完成", "import_id", imp.ID, "total", imp.Total)
+	if impCtx.Err() == nil && m.ctx.Err() == nil {
+		if latest, lErr := m.st.GetDownloadImport(imp.ID); lErr == nil && latest != nil && latest.Status == "resolving" {
+			_, _ = m.st.RefreshDownloadImportCounts(imp.ID)
+			_ = m.st.SetDownloadImportStatus(imp.ID, "ready", "")
+			m.publishImport(imp.ID)
+			log.Info("歌名批量解析完成", "import_id", imp.ID, "total", imp.Total)
+		}
 	}
 }
 

@@ -107,4 +107,30 @@ func TestDownloadImportLibraryMatchesAndSelectAllFirst(t *testing.T) {
 	if selOut.SelectedCount != 1 || selOut.Import.ResolvedCount != 2 || selOut.Import.AmbiguousCount != 0 {
 		t.Fatalf("expected selected_count=1 resolved=2 ambiguous=0, got %+v", selOut)
 	}
+
+	// 3. Check POST /cancel on a resolving import preserves resolved items and cancels remaining pending/resolving items
+	imp2, err := st.CreateDownloadImport("prov-1", "bilibili", "names", "水星记\n我们俩\n保留", "lines", []string{"水星记", "我们俩", "保留"})
+	if err != nil {
+		t.Fatalf("create import 2: %v", err)
+	}
+	cDone := model.DownloadCandidate{Source: "bilibili", RemoteID: "b1", Title: "水星记", Artists: []string{"郭顶"}}
+	imp2.Items[0].Status = "resolved"
+	imp2.Items[0].Candidates = []model.DownloadCandidate{cDone}
+	imp2.Items[0].SelectedCandidate = &cDone
+	_ = st.UpdateDownloadImportItem(imp2.Items[0])
+	imp2.Items[1].Status = "resolving"
+	_ = st.UpdateDownloadImportItem(imp2.Items[1])
+	// item 2 stays "pending"
+
+	resp, err = http.Post(ts.URL+"/api/download/imports/"+imp2.ID+"/cancel", "application/json", nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /cancel failed: %v %v", resp, err)
+	}
+	var canceledImp model.DownloadImport
+	_ = json.NewDecoder(resp.Body).Decode(&canceledImp)
+	resp.Body.Close()
+
+	if canceledImp.Status != "ready" || canceledImp.ResolvedCount != 1 || canceledImp.FailedCount != 2 {
+		t.Fatalf("expected canceled import status=ready resolved=1 failed=2, got %+v", canceledImp)
+	}
 }

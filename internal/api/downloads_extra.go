@@ -188,6 +188,44 @@ func (s *Server) handleSelectAllFirstCandidates(w http.ResponseWriter, r *http.R
 	})
 }
 
+// handleCancelDownloadImport aborts an in-flight name resolution batch, marks remaining pending/resolving
+// items as canceled, preserves already-resolved items, and unblocks new parse batches immediately.
+func (s *Server) handleCancelDownloadImport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	imp, err := s.store.GetDownloadImport(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if imp == nil {
+		writeError(w, http.StatusNotFound, "名称解析批次不存在")
+		return
+	}
+	if imp.Status != "resolving" {
+		writeJSON(w, http.StatusOK, imp)
+		return
+	}
+
+	if err := s.store.SetDownloadImportStatus(imp.ID, "ready", "已手动取消剩余解析"); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.CancelPendingDownloadImportItems(imp.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.downloads.CancelImport(imp.ID)
+	s.downloads.WakeImports()
+
+	refreshed, err := s.store.RefreshDownloadImportCounts(imp.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.publishDownloadImport(&refreshed)
+	writeJSON(w, http.StatusOK, refreshed)
+}
+
 // handleArchiveAllDownloadItems archives all pending/skipped/failed items that already have
 // a downloaded audio file in the isolated download workspace.
 func (s *Server) handleArchiveAllDownloadItems(w http.ResponseWriter, r *http.Request) {

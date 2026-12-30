@@ -404,6 +404,10 @@ export const api = {
       `/api/download/imports/${encodeURIComponent(id)}/select-all-first`,
       { method: 'POST' }
     ),
+  cancelDownloadImport: (id: string) =>
+    request<DownloadImport>(`/api/download/imports/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
   selectDownloadCandidate: (importId: string, itemId: string, candidateIndex: number) =>
     request<DownloadImport>(
       `/api/download/imports/${encodeURIComponent(importId)}/items/${encodeURIComponent(itemId)}/select`,

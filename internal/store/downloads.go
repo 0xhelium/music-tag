@@ -197,6 +197,16 @@ func (s *Store) SetDownloadImportStatus(id, status, errMessage string) error {
 	return err
 }
 
+// CancelPendingDownloadImportItems marks remaining pending/resolving items in an import as canceled
+// while preserving items that were already resolved or marked ambiguous.
+func (s *Store) CancelPendingDownloadImportItems(importID string) error {
+	_, err := s.db.Exec(`
+UPDATE download_import_items
+SET status = 'failed', error_code = 'CANCELED', error_message = '已手动取消解析', updated_at = ?
+WHERE import_id = ? AND status IN ('pending', 'resolving')`, time.Now().UTC(), importID)
+	return err
+}
+
 // RefreshDownloadImportCounts recalculates summary counters from item states.
 func (s *Store) RefreshDownloadImportCounts(id string) (model.DownloadImport, error) {
 	_, err := s.db.Exec(`
