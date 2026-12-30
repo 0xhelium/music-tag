@@ -30,6 +30,7 @@ func main() {
 		addr        = flag.String("addr", cfg.ListenAddr, "HTTP listen address (e.g. :8787 or 127.0.0.1:8787)")
 		dataDir     = flag.String("data", cfg.DataDir, "Data directory for SQLite index and undo blobs")
 		musicDir    = flag.String("music", "", "Optional music directory to auto-register and scan on startup")
+		downloadDir = flag.String("downloads", cfg.DownloadDir, "Download workspace directory (outside library roots)")
 		openBrowser = flag.Bool("open", cfg.OpenBrowser, "Automatically open browser on startup")
 		noAuth      = flag.Bool("no-auth", cfg.DisableAuth, "Disable web login authentication (for trusted localhost use only)")
 		logLevel    = flag.String("log-level", cfg.LogLevel, "Log level: debug | info | warn | error")
@@ -57,6 +58,12 @@ func main() {
 	}
 
 	settings, _ := st.GetSettings()
+	if strings.TrimSpace(settings.DownloadDir) == "" && strings.TrimSpace(*downloadDir) != "" {
+		// Environment/CLI supplies the initial download workspace; it can still be
+		// changed later in Settings.
+		settings.DownloadDir = strings.TrimSpace(*downloadDir)
+		_ = st.SaveSettings(settings)
+	}
 	eng := scraper.NewEngine(settings.HTTPProxy)
 	jm := jobs.NewManager(st, eng, *workers, cfg.TrackTimeout)
 

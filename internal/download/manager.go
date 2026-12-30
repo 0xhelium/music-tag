@@ -5,61 +5,54 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/tagflow/music-tag/internal/jobs"
 	"github.com/tagflow/music-tag/internal/logger"
 	"github.com/tagflow/music-tag/internal/model"
-	"github.com/tagflow/music-tag/internal/scanner"
 	"github.com/tagflow/music-tag/internal/scraper"
 	"github.com/tagflow/music-tag/internal/store"
 	"github.com/tagflow/music-tag/internal/tagger"
 )
 
-const InboxDirName = "TagFlow下载收件箱"
+const (
+	DownloadIncomingDirName = ".incoming"
+	mediaMaxBytes           = int64(512 << 20)
+)
 
-// CommitFunc stages a downloaded track in the library and commits it atomically.
-// It returns the commit batch ID recorded in undo history.
-type CommitFunc func(ctx context.Context, trackID string) (string, error)
+// ErrArchiveConflict tells the download engine that a final library path already
+// exists and the configured conflict policy forbids overwriting it.
+var ErrArchiveConflict = errors.New("目标位置已存在同名文件")
 
-type ManagerOption func(*Manager)
-
-func WithMediaClient(client *http.Client) ManagerOption {
-	return func(m *Manager) {
-		if client != nil {
-			m.media = client
-			// A caller-supplied client is trusted code-level configuration (embedders/tests).
-			// It also makes loopback media servers testable without weakening HTTP defaults.
-			m.allowLocalMedia = true
-		}
-	}
+// ArchiveRequest asks the library layer to place a validated, tagged download
+// into a library root. The file is moved; it is never copied over an existing file.
+type ArchiveRequest struct {
+	DownloadPath   string
+	RootID         string
+	Template       string
+	ConflictPolicy string
+	Tags           model.TagFields
 }
 
-func WithRetryDelays(base, circuit time.Duration) ManagerOption {
-	return func(m *Manager) {
-		if base > 0 {
-			m.retryBase = base
-		}
-		if circuit > 0 {
-			m.circuitDelay = circuit
-		}
-	}
+type ArchiveResult struct {
+	TrackID    string
+	TargetPath string
+	BatchID    string
 }
+
+type ArchiveFunc func(ctx context.Context, req ArchiveRequest) (ArchiveResult, error)
 
 type Manager struct {
-	st              *store.Store
-	provider        Provider
-	events          *jobs.Manager
-	limiter         *RateLimiter
-	media           *http.Client
-	commit          CommitFunc
-	allowLocalMedia bool
+	st      *store.Store
+	gateway Gateway
+	events  *jobs.Manager
+	archive ArchiveFunc
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -69,35 +62,23 @@ type Manager struct {
 	jobWake    chan struct{}
 	startOnce  sync.Once
 
-	retryBase    time.Duration
-	circuitDelay time.Duration
-
 	jobCancelMu sync.Mutex
 	jobCancels  map[string]context.CancelFunc
 }
 
-func NewManager(st *store.Store, provider Provider, events *jobs.Manager, commit CommitFunc, opts ...ManagerOption) *Manager {
-	settings, _ := st.GetSettings()
+func NewManager(st *store.Store, gateway Gateway, events *jobs.Manager, archive ArchiveFunc) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{
-		st:           st,
-		provider:     provider,
-		events:       events,
-		limiter:      NewRateLimiter(provider.Descriptor().RateRules),
-		media:        NewMediaHTTPClient(settings.HTTPProxy),
-		commit:       commit,
-		ctx:          ctx,
-		cancel:       cancel,
-		importWake:   make(chan struct{}, 1),
-		jobWake:      make(chan struct{}, 1),
-		retryBase:    2 * time.Second,
-		circuitDelay: 30 * time.Second,
-		jobCancels:   make(map[string]context.CancelFunc),
+	return &Manager{
+		st:         st,
+		gateway:    gateway,
+		events:     events,
+		archive:    archive,
+		ctx:        ctx,
+		cancel:     cancel,
+		importWake: make(chan struct{}, 1),
+		jobWake:    make(chan struct{}, 1),
+		jobCancels: make(map[string]context.CancelFunc),
 	}
-	for _, opt := range opts {
-		opt(m)
-	}
-	return m
 }
 
 func (m *Manager) Start() {
@@ -128,13 +109,7 @@ func (m *Manager) WakeJobs() {
 	}
 }
 
-// Descriptor exposes provider capabilities and display metadata to the API/UI.
-func (m *Manager) Descriptor() ProviderDescriptor {
-	return m.provider.Descriptor()
-}
-
 // CancelJob interrupts an in-flight provider call or media download.
-// Queued items are marked cancelled by the API/store before this is called.
 func (m *Manager) CancelJob(jobID string) {
 	m.jobCancelMu.Lock()
 	cancel := m.jobCancels[jobID]
@@ -204,83 +179,6 @@ func canceledProviderError() *ProviderError {
 	return newProviderError(ErrTemporary, "CANCELED", "任务已取消或服务正在停止", 0)
 }
 
-func retryWaitLabel(e *ProviderError) string {
-	if e == nil {
-		return "上游繁忙"
-	}
-	switch e.Kind {
-	case ErrRateLimited:
-		return "上游限流"
-	case ErrCircuitOpen:
-		return "上游过载熔断"
-	default:
-		return "上游繁忙"
-	}
-}
-
-func capDuration(d, max time.Duration) time.Duration {
-	if d > max {
-		return max
-	}
-	return d
-}
-
-// limitedCall applies the provider's shared rate limiter and retries only
-// transient/provider-rate errors with bounded backoff.
-func limitedCall[T any](
-	ctx context.Context,
-	m *Manager,
-	onWait func(*ProviderError, time.Duration),
-	fn func(context.Context) (T, *ProviderError),
-) (T, *ProviderError) {
-	var zero T
-	for attempt := 0; ; attempt++ {
-		if err := m.limiter.Wait(ctx); err != nil {
-			return zero, canceledProviderError()
-		}
-		v, perr := fn(ctx)
-		if perr == nil {
-			return v, nil
-		}
-		if ctx.Err() != nil {
-			return zero, canceledProviderError()
-		}
-		if !perr.retryable() {
-			return zero, perr
-		}
-		maxRetries := 3
-		delay := m.retryBase * time.Duration(1<<attempt)
-		switch perr.Kind {
-		case ErrRateLimited:
-			maxRetries = 6
-			delay = perr.RetryAfter
-			if delay <= 0 {
-				delay = 15 * time.Second
-			}
-			delay = capDuration(delay, 5*time.Minute)
-		case ErrCircuitOpen:
-			maxRetries = 2
-			delay = m.circuitDelay
-			if perr.RetryAfter > 0 {
-				delay = perr.RetryAfter
-			}
-			delay = capDuration(delay, 5*time.Minute)
-		default:
-			delay = capDuration(delay, 30*time.Second)
-		}
-		if attempt >= maxRetries {
-			return zero, perr
-		}
-		if onWait != nil {
-			onWait(perr, delay)
-		}
-		m.limiter.Pause(delay)
-		if err := sleepCtx(ctx, delay); err != nil {
-			return zero, canceledProviderError()
-		}
-	}
-}
-
 func (m *Manager) importLoop() {
 	defer m.wg.Done()
 	log := logger.Module("download")
@@ -321,9 +219,7 @@ func (m *Manager) resolveImport(imp *model.DownloadImport) {
 		m.publishImport(imp.ID)
 
 		keyword := cleanImportKeyword(it.Keyword)
-		cands, perr := limitedCall(m.ctx, m, nil, func(ctx context.Context) ([]model.DownloadCandidate, *ProviderError) {
-			return m.provider.Search(ctx, SearchRequest{Source: imp.Source, Keyword: keyword, Limit: 10, Page: 1})
-		})
+		cands, perr := m.gateway.Search(m.ctx, imp.ProviderID, SearchRequest{Source: imp.Source, Keyword: keyword, Limit: 10, Page: 1})
 		if m.ctx.Err() != nil {
 			it.Status = "pending"
 			_ = m.st.UpdateDownloadImportItem(*it)
@@ -340,6 +236,9 @@ func (m *Manager) resolveImport(imp *model.DownloadImport) {
 		}
 
 		ranked, selectedIdx, status := RankCandidates(keyword, cands)
+		for i := range ranked {
+			ranked[i].ProviderID = imp.ProviderID
+		}
 		it.Candidates = ranked
 		it.Status = status
 		it.ErrorCode = ""
@@ -389,26 +288,6 @@ func (m *Manager) jobLoop() {
 	}
 }
 
-func (m *Manager) findRoot(rootID string) (*model.LibraryRoot, error) {
-	roots, err := m.st.ListRoots()
-	if err != nil {
-		return nil, err
-	}
-	for i := range roots {
-		if roots[i].ID == rootID {
-			info, statErr := os.Stat(roots[i].Path)
-			if statErr != nil {
-				return nil, statErr
-			}
-			if !info.IsDir() {
-				return nil, fmt.Errorf("目标根目录不是文件夹: %s", roots[i].Path)
-			}
-			return &roots[i], nil
-		}
-	}
-	return nil, fmt.Errorf("目标曲库根目录不存在")
-}
-
 func (m *Manager) processJob(job *model.DownloadJob) {
 	log := logger.Module("download")
 	jobCtx, jobCancel := context.WithCancel(m.ctx)
@@ -418,7 +297,6 @@ func (m *Manager) processJob(job *model.DownloadJob) {
 		m.clearJobCancel(job.ID)
 	}()
 
-	root, rootErr := m.findRoot(job.RootID)
 	for {
 		if jobCtx.Err() != nil {
 			break
@@ -431,7 +309,7 @@ func (m *Manager) processJob(job *model.DownloadJob) {
 			break
 		}
 		if current.Status == "paused" {
-			// Pause takes effect after the current track commits. Resume sets running.
+			// Pause takes effect after the current track finishes.
 			if err := sleepCtx(m.ctx, 500*time.Millisecond); err != nil {
 				break
 			}
@@ -450,11 +328,7 @@ func (m *Manager) processJob(job *model.DownloadJob) {
 		if next == nil {
 			break
 		}
-		if root == nil {
-			m.failQueuedJobItems(job.ID, rootErr)
-			break
-		}
-		m.processDownloadItem(jobCtx, current, root, next)
+		m.processDownloadItem(jobCtx, current, next)
 		m.publishJob(job.ID)
 		if jobCtx.Err() != nil {
 			break
@@ -465,7 +339,6 @@ func (m *Manager) processJob(job *model.DownloadJob) {
 	if err == nil && final != nil {
 		switch {
 		case final.Status == "cancelled":
-			// API already marked queued items cancelled.
 		case m.ctx.Err() != nil && final.Status != "paused":
 			_ = m.st.SetDownloadJobStatus(job.ID, "queued")
 		case final.Status != "paused":
@@ -476,40 +349,10 @@ func (m *Manager) processJob(job *model.DownloadJob) {
 	log.Info("下载任务处理结束", "job_id", job.ID)
 }
 
-func (m *Manager) failQueuedJobItems(jobID string, cause error) {
-	job, err := m.st.GetDownloadJob(jobID)
-	if err != nil || job == nil {
-		return
-	}
-	msg := "目标曲库根目录不可用"
-	if cause != nil {
-		msg += ": " + cause.Error()
-	}
-	for i := range job.Items {
-		it := &job.Items[i]
-		if it.Status != "queued" && it.Status != "running" {
-			continue
-		}
-		it.Status = "failed"
-		it.Stage = "目标根目录不可用"
-		it.ErrorCode = "ROOT_UNAVAILABLE"
-		it.ErrorMessage = msg
-		it.Progress = 0
-		if err := m.st.UpdateDownloadItem(it); err != nil {
-			return
-		}
-	}
-}
-
 func (m *Manager) saveItem(it *model.DownloadItem) {
 	if err := m.st.UpdateDownloadItem(it); err != nil {
 		logger.Module("download").Warn("保存下载条目状态失败", "item_id", it.ID, "error", err)
 	}
-}
-
-func (m *Manager) jobCancelled(jobID string) bool {
-	job, err := m.st.GetDownloadJob(jobID)
-	return err == nil && job != nil && job.Status == "cancelled"
 }
 
 func (m *Manager) finalizeInterruptedItem(jobID, itemID string) {
@@ -535,12 +378,6 @@ func (m *Manager) finalizeInterruptedItem(jobID, itemID string) {
 	}
 }
 
-func transitionStage(it *model.DownloadItem, status, stage string, progress int) {
-	it.Status = status
-	it.Stage = stage
-	it.Progress = progress
-}
-
 func (m *Manager) failDownloadItem(it *model.DownloadItem, code, message string) {
 	it.Status = "failed"
 	it.Stage = "下载失败"
@@ -548,263 +385,262 @@ func (m *Manager) failDownloadItem(it *model.DownloadItem, code, message string)
 	if it.ErrorCode == "" {
 		it.ErrorCode = "DOWNLOAD_FAILED"
 	}
-	if len(it.ErrorMessage) == 0 || message != "" {
-		it.ErrorMessage = message
-	}
-	if it.Progress < 0 || it.Progress > 100 {
-		it.Progress = 0
-	}
+	it.ErrorMessage = message
 }
 
-// cleanupPreviousAttempt removes an uncommitted inbox artifact left by a failed or
-// interrupted attempt for this same item. Committed/final-path files are never touched.
-func (m *Manager) cleanupPreviousAttempt(root *model.LibraryRoot, it *model.DownloadItem) {
-	if strings.TrimSpace(it.LocalTrackID) == "" {
-		return
-	}
-	tr, err := m.st.GetTrack(it.LocalTrackID)
-	if err == nil && tr != nil && tr.RootID == root.ID && tr.IsInbox &&
-		pathInsideRoot(filepath.Join(root.Path, InboxDirName), tr.FilePath) {
-		_ = m.st.DeleteStagedChange(tr.ID)
-		_ = m.st.DeleteTrack(tr.ID)
-		_ = os.Remove(tr.FilePath)
-	}
-	it.LocalTrackID = ""
-	it.TargetPath = ""
-	it.CommitBatchID = ""
-}
-
-func (m *Manager) processDownloadItem(ctx context.Context, job *model.DownloadJob, root *model.LibraryRoot, it *model.DownloadItem) {
+func (m *Manager) processDownloadItem(ctx context.Context, job *model.DownloadJob, it *model.DownloadItem) {
 	log := logger.Module("download")
-	m.cleanupPreviousAttempt(root, it)
 	it.Status = "running"
-	it.Stage = "获取音频链接"
+	it.Stage = "准备下载"
 	it.Progress = 1
 	it.ErrorCode = ""
 	it.ErrorMessage = ""
 	it.Warning = ""
 	it.BytesDownloaded = 0
 	it.BytesTotal = 0
-	it.TargetPath = ""
-	it.CommitBatchID = ""
+
+	reusable := false
+	if p := strings.TrimSpace(it.DownloadPath); p != "" {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			reusable = true
+		}
+	}
+	if !reusable {
+		it.DownloadPath = ""
+		it.LocalTrackID = ""
+		it.TargetPath = ""
+		it.CommitBatchID = ""
+	}
 	m.saveItem(it)
 	m.publishJob(job.ID)
-
 	if ctx.Err() != nil {
 		m.finalizeInterruptedItem(job.ID, it.ID)
 		return
 	}
 
-	cleanupTemp := func() {
-		matches, _ := filepath.Glob(filepath.Join(root.Path, ".tagflow-downloads", it.ID+".download*"))
-		for _, p := range matches {
-			_ = os.Remove(p)
-		}
-	}
-	defer cleanupTemp()
-
-	onWait := func(perr *ProviderError, d time.Duration) {
-		it.Stage = fmt.Sprintf("%s，等待 %s 后重试", retryWaitLabel(perr), d.Round(time.Second))
-		m.saveItem(it)
-	}
-	it.Stage = "获取音频链接"
-	m.saveItem(it)
-	resolve := func() (*DownloadPlan, *ProviderError) {
-		return limitedCall(ctx, m, onWait, func(c context.Context) (*DownloadPlan, *ProviderError) {
-			return m.provider.Resolve(c, ResolveRequest{Source: it.Source, RemoteID: it.RemoteID, QualityID: it.Quality})
-		})
-	}
-	plan, perr := resolve()
-	if ctx.Err() != nil {
-		m.finalizeInterruptedItem(job.ID, it.ID)
-		return
-	}
-	if perr != nil {
-		m.failDownloadItem(it, perr.Code, perr.Message)
+	settings, _ := m.st.GetSettings()
+	downloadDir, derr := ResolveDownloadDir(m.st)
+	if derr != nil {
+		m.failDownloadItem(it, "DOWNLOAD_DIR_INVALID", derr.Error())
 		m.saveItem(it)
 		return
 	}
-	if plan == nil || len(plan.Resources) == 0 {
-		m.failDownloadItem(it, "EMPTY_PLAN", "音乐接口未返回可用的下载资源")
-		m.saveItem(it)
-		return
-	}
-	it.ActualBitrate = plan.Audio.BitrateKbps
-	if plan.Audio.SizeBytes > 0 {
-		it.BytesTotal = plan.Audio.SizeBytes
-	}
-
-	tempDir := filepath.Join(root.Path, ".tagflow-downloads")
-	if err := os.MkdirAll(tempDir, 0o755); err != nil {
-		m.failDownloadItem(it, "IO_ERROR", "创建下载临时目录失败: "+err.Error())
-		m.saveItem(it)
-		return
-	}
-	cleanupTemp()
-	partPath := filepath.Join(tempDir, it.ID+".download")
-	transitionStage(it, "running", "下载音频", 3)
-	m.saveItem(it)
-
-	var lastPersist time.Time
-	onProgress := func(downloaded, total int64) {
-		it.BytesDownloaded = downloaded
-		if total > 0 {
-			it.BytesTotal = total
-			pct := 3 + int(float64(downloaded)/float64(total)*57)
-			if pct > 60 {
-				pct = 60
-			}
-			if pct > it.Progress {
-				it.Progress = pct
-			}
-		}
-		if time.Since(lastPersist) >= 750*time.Millisecond {
-			lastPersist = time.Now()
-			m.saveItem(it)
-		}
-	}
-
-	var fetchRes *mediaFetchResult
-	currentPlan := plan
-	for attempt := 0; attempt < 2; attempt++ {
-		res, ferr := fetchMediaResource(ctx, m.media, currentPlan.Resources[0], partPath, mediaMaxBytes, onProgress, m.allowLocalMedia)
-		if ctx.Err() != nil {
-			m.finalizeInterruptedItem(job.ID, it.ID)
-			return
-		}
-		if ferr == nil {
-			fetchRes = res
-			break
-		}
-		if ferr.Code == "DOWNLOAD_EXPIRED" && attempt == 0 {
-			transitionStage(it, "running", "刷新下载链接", 2)
-			m.saveItem(it)
-			refreshed, rerr := resolve()
+	if !reusable {
+		if err := m.downloadToDirectory(ctx, job, it, settings, downloadDir); err != nil {
 			if ctx.Err() != nil {
 				m.finalizeInterruptedItem(job.ID, it.ID)
 				return
 			}
-			if rerr != nil || refreshed == nil || len(refreshed.Resources) == 0 {
-				if rerr != nil {
-					m.failDownloadItem(it, rerr.Code, rerr.Message)
-				} else {
-					m.failDownloadItem(it, "EMPTY_PLAN", "刷新下载链接失败")
-				}
+			var pe *ProviderError
+			switch {
+			case errors.As(err, &pe):
+				m.failDownloadItem(it, pe.Code, pe.Message)
+			default:
+				m.failDownloadItem(it, "DOWNLOAD_FAILED", err.Error())
+			}
+			m.saveItem(it)
+			return
+		}
+		it.Progress = 86
+		it.Stage = "已写入下载目录"
+		m.saveItem(it)
+	}
+
+	meta, err := tagger.ReadMetadata(it.DownloadPath)
+	if err != nil {
+		m.failDownloadItem(it, "DOWNLOAD_FILE_INVALID", "下载目录中的文件无法读取: "+err.Error())
+		m.saveItem(it)
+		return
+	}
+	tags := meta.Tags
+	incomplete := strings.TrimSpace(tags.Title) == "" || strings.TrimSpace(tags.Artist) == ""
+	it.TargetPath = it.DownloadPath
+
+	if job.AutoArchive && !incomplete {
+		it.Stage = "自动归档"
+		it.Progress = 90
+		m.saveItem(it)
+		res, aerr := m.archive(ctx, ArchiveRequest{
+			DownloadPath:   it.DownloadPath,
+			RootID:         job.RootID,
+			Template:       job.Template,
+			ConflictPolicy: job.ConflictPolicy,
+			Tags:           tags,
+		})
+		if aerr != nil {
+			if ctx.Err() != nil {
+				m.finalizeInterruptedItem(job.ID, it.ID)
+				return
+			}
+			if errors.Is(aerr, ErrArchiveConflict) {
+				it.Status = "skipped"
+				it.Stage = "目标同名冲突，文件保留在下载目录"
+				it.ErrorCode = "TARGET_CONFLICT"
+				it.ErrorMessage = aerr.Error()
+				it.Progress = 100
+				it.TargetPath = it.DownloadPath
 				m.saveItem(it)
 				return
 			}
-			currentPlan = refreshed
-			it.ActualBitrate = refreshed.Audio.BitrateKbps
-			continue
+			m.failDownloadItem(it, "ARCHIVE_FAILED", "自动归档失败: "+aerr.Error())
+			it.TargetPath = it.DownloadPath
+			m.saveItem(it)
+			return
 		}
-		m.failDownloadItem(it, ferr.Code, ferr.Message)
+		it.Status = "done"
+		it.Stage = "已自动归档"
+		it.Progress = 100
+		it.LocalTrackID = res.TrackID
+		it.TargetPath = res.TargetPath
+		it.DownloadPath = ""
+		it.CommitBatchID = res.BatchID
+		it.ErrorCode = ""
+		it.ErrorMessage = ""
 		m.saveItem(it)
+		log.Info("下载并自动归档完成", "job_id", job.ID, "item_id", it.ID, "track_id", res.TrackID, "path", res.TargetPath)
 		return
 	}
-	if fetchRes == nil {
-		m.failDownloadItem(it, "DOWNLOAD_FAILED", "音频下载失败")
+
+	it.Progress = 100
+	it.ErrorCode = ""
+	it.ErrorMessage = ""
+	it.TargetPath = it.DownloadPath
+	if incomplete {
+		it.Status = "needs_review"
+		it.Stage = "已下载到下载目录，元数据不足，等待人工处理"
+		it.ErrorCode = "METADATA_INCOMPLETE"
+		it.ErrorMessage = "元数据缺少歌名或歌手，无法自动计算归档路径"
+	} else if job.AutoArchive {
+		it.Status = "needs_review"
+		it.Stage = "已下载到下载目录，等待人工归档"
+	} else {
+		it.Status = "needs_review"
+		it.Stage = "已下载到下载目录，等待手动归档"
+	}
+	m.saveItem(it)
+}
+
+// downloadToDirectory obtains the media stream from the provider host, validates
+// and tags it, then atomically places it in the configured download directory.
+func (m *Manager) downloadToDirectory(ctx context.Context, job *model.DownloadJob, it *model.DownloadItem, settings model.AppSettings, downloadDir string) error {
+	if err := os.MkdirAll(filepath.Join(downloadDir, DownloadIncomingDirName), 0o755); err != nil {
+		return fmt.Errorf("创建下载临时目录失败: %w", err)
+	}
+	partPath := filepath.Join(downloadDir, DownloadIncomingDirName, it.ID+".part")
+	_ = os.Remove(partPath)
+	defer func() { _ = os.Remove(partPath) }()
+
+	it.Stage = "获取音频链接"
+	it.Progress = 2
+	m.saveItem(it)
+
+	var plan *DownloadPlan
+	verifiedPath := ""
+	for attempt := 0; attempt < 2 && verifiedPath == ""; attempt++ {
+		p, perr := m.gateway.Resolve(ctx, it.ProviderID, ResolveRequest{Source: it.Source, RemoteID: it.RemoteID, QualityID: it.Quality})
+		if perr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return perr
+		}
+		plan = p
+		it.ActualBitrate = p.Audio.BitrateKbps
+		if p.Audio.SizeBytes > 0 {
+			it.BytesTotal = p.Audio.SizeBytes
+		}
+		it.Stage = "下载音频"
+		it.Progress = 4
 		m.saveItem(it)
-		return
+
+		body, perr := m.gateway.OpenStream(ctx, it.ProviderID, p)
+		if perr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if attempt == 0 {
+				it.Stage = "刷新音频流后重试"
+				m.saveItem(it)
+				continue
+			}
+			return perr
+		}
+		var lastPersist time.Time
+		onProgress := func(downloaded, total int64) {
+			it.BytesDownloaded = downloaded
+			if total > 0 {
+				it.BytesTotal = total
+				pct := 4 + int(float64(downloaded)/float64(total)*76)
+				if pct > 80 {
+					pct = 80
+				}
+				if pct > it.Progress {
+					it.Progress = pct
+				}
+			}
+			if time.Since(lastPersist) >= 750*time.Millisecond {
+				lastPersist = time.Now()
+				m.saveItem(it)
+			}
+		}
+		sizeHint := p.Audio.SizeBytes
+		if sizeHint <= 0 {
+			sizeHint = it.BytesTotal
+		}
+		_, copyErr := writeStreamToFile(ctx, body, partPath, mediaMaxBytes, sizeHint, onProgress)
+		_ = body.Close()
+		if copyErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if attempt == 0 {
+				it.Stage = "音频流中断，重新获取"
+				m.saveItem(it)
+				continue
+			}
+			return copyErr
+		}
+		verifiedPath = partPath
 	}
-	it.BytesDownloaded = fetchRes.Bytes
-	if it.BytesTotal <= 0 {
-		it.BytesTotal = fetchRes.Bytes
+	if plan == nil || verifiedPath == "" {
+		return fmt.Errorf("音频下载失败")
 	}
-	it.Progress = 62
+
+	it.Progress = 82
 	it.Stage = "校验音频"
 	m.saveItem(it)
 
-	ext, err := detectAudioExtension(partPath)
+	ext, err := detectAudioExtension(verifiedPath)
 	if err != nil {
-		m.failDownloadItem(it, "UNSUPPORTED_FORMAT", err.Error())
-		m.saveItem(it)
-		return
+		return &ProviderError{Kind: ErrUnsupported, Code: "UNSUPPORTED_FORMAT", Message: err.Error()}
 	}
-	verifiedPath := partPath + ext
-	if err := os.Rename(partPath, verifiedPath); err != nil {
-		m.failDownloadItem(it, "IO_ERROR", "整理临时下载文件失败: "+err.Error())
-		m.saveItem(it)
-		return
+	typedPath := verifiedPath + ext
+	if err := os.Rename(verifiedPath, typedPath); err != nil {
+		return fmt.Errorf("整理下载临时文件失败: %w", err)
 	}
-	meta, err := tagger.ReadMetadata(verifiedPath)
+	verifiedPath = typedPath
+	defer func() { _ = os.Remove(typedPath) }()
+
+	meta, err := tagger.ReadMetadata(typedPath)
 	if err != nil {
-		m.failDownloadItem(it, "UNSUPPORTED_FORMAT", "音频格式无法被 TagLib 识别或文件损坏: "+err.Error())
-		m.saveItem(it)
-		return
+		return &ProviderError{Kind: ErrUnsupported, Code: "UNSUPPORTED_FORMAT", Message: "音频格式无法被 TagLib 识别或文件损坏: " + err.Error()}
 	}
 	if meta.DurationMs <= 0 {
-		m.failDownloadItem(it, "UNSUPPORTED_FORMAT", "音频文件时长无效，疑似不完整或不是有效音频")
-		m.saveItem(it)
-		return
+		return &ProviderError{Kind: ErrUnsupported, Code: "UNSUPPORTED_FORMAT", Message: "音频文件时长无效，疑似不完整或不是有效音频"}
 	}
 
-	inboxDir := filepath.Join(root.Path, InboxDirName)
-	if err := os.MkdirAll(inboxDir, 0o755); err != nil {
-		m.failDownloadItem(it, "IO_ERROR", "创建下载收件箱失败: "+err.Error())
-		m.saveItem(it)
-		return
-	}
-	inboxPath, err := uniqueInboxPath(inboxDir, it.ID, ext)
-	if err != nil {
-		m.failDownloadItem(it, "IO_ERROR", "准备收件箱文件失败: "+err.Error())
-		m.saveItem(it)
-		return
-	}
-	if err := os.Rename(verifiedPath, inboxPath); err != nil {
-		m.failDownloadItem(it, "IO_ERROR", "移入下载收件箱失败: "+err.Error())
-		m.saveItem(it)
-		return
-	}
-
-	if ctx.Err() != nil {
-		m.finalizeInterruptedItem(job.ID, it.ID)
-		return
-	}
-	it.Stage = "写入曲库索引"
-	it.Progress = 68
-	m.saveItem(it)
-	tr, err := scanner.IndexFile(ctx, m.st, *root, inboxPath)
-	if ctx.Err() != nil {
-		m.finalizeInterruptedItem(job.ID, it.ID)
-		return
-	}
-	if err != nil {
-		_ = os.Remove(inboxPath)
-		m.failDownloadItem(it, "INDEX_FAILED", "收件箱音频入库失败: "+err.Error())
-		m.saveItem(it)
-		return
-	}
-	it.LocalTrackID = tr.ID
-	it.TargetPath = inboxPath
-	m.saveItem(it)
-	if m.events != nil {
-		m.events.Publish(model.SSEEvent{Type: "scan_update", Payload: map[string]any{"done": true, "downloaded": 1, "track_id": tr.ID}})
-	}
-
-	// If cancelled/shutdown after this point, remove the not-yet-staged inbox file.
-	discardUnstaged := func() {
-		_ = m.st.DeleteStagedChange(tr.ID)
-		_ = m.st.DeleteTrack(tr.ID)
-		_ = os.Remove(inboxPath)
-	}
-
-	settings, _ := m.st.GetSettings()
 	warnings := make([]string, 0, 2)
 	lyricsText := ""
 	if job.FetchLyrics {
+		it.Stage = "获取歌词"
+		m.saveItem(it)
 		lyricID := strings.TrimSpace(it.LyricID)
 		if lyricID == "" {
 			lyricID = it.RemoteID
 		}
-		it.Stage = "获取歌词"
-		m.saveItem(it)
-		lyrics, lerr := limitedCall(ctx, m, onWait, func(c context.Context) (*Lyrics, *ProviderError) {
-			return m.provider.FetchLyrics(c, it.Source, lyricID)
-		})
+		lyrics, lerr := m.gateway.FetchLyrics(ctx, it.ProviderID, it.Source, lyricID)
 		if ctx.Err() != nil {
-			discardUnstaged()
-			m.finalizeInterruptedItem(job.ID, it.ID)
-			return
+			return ctx.Err()
 		}
 		if lerr != nil {
 			warnings = append(warnings, "歌词获取失败: "+lerr.Message)
@@ -819,55 +655,34 @@ func (m *Manager) processDownloadItem(ctx context.Context, job *model.DownloadJo
 		}
 	}
 
-	coverBlob := ""
+	var coverBytes []byte
 	if job.FetchCover && strings.TrimSpace(it.PicID) != "" {
 		it.Stage = "获取专辑封面"
 		m.saveItem(it)
-		coverURL, cerr := limitedCall(ctx, m, onWait, func(c context.Context) (string, *ProviderError) {
-			return m.provider.FetchArtworkURL(c, it.Source, it.PicID)
-		})
+		data, cerr := m.gateway.FetchArtwork(ctx, it.ProviderID, it.Source, it.PicID)
 		if ctx.Err() != nil {
-			discardUnstaged()
-			m.finalizeInterruptedItem(job.ID, it.ID)
-			return
+			return ctx.Err()
 		}
 		if cerr != nil {
 			warnings = append(warnings, "封面获取失败: "+cerr.Message)
+		} else if _, _, _, ok := tagger.DecodeImageDimensions(data); !ok {
+			warnings = append(warnings, "封面图片格式无法识别，已跳过")
 		} else {
-			imgBytes, ierr := fetchArtworkBytes(ctx, m.media, coverURL, 12<<20, m.allowLocalMedia)
-			if ctx.Err() != nil {
-				discardUnstaged()
-				m.finalizeInterruptedItem(job.ID, it.ID)
-				return
-			}
-			if ierr != nil {
-				warnings = append(warnings, "封面下载失败: "+ierr.Message)
-			} else if _, _, _, ok := tagger.DecodeImageDimensions(imgBytes); !ok {
-				warnings = append(warnings, "封面图片格式无法识别，已跳过")
-			} else if blob, serr := tagger.SaveBlob(m.st.BlobsDir(), imgBytes); serr != nil {
-				warnings = append(warnings, "封面缓存失败: "+serr.Error())
-			} else {
-				coverBlob = blob
-			}
+			coverBytes = data
 		}
 	}
 
 	artistSep := settings.ArtistSeparator
-	if artistSep != "" {
-		switch artistSep {
-		case " / ", "/", "; ":
-		default:
-			artistSep = " / "
-		}
-	} else {
+	switch artistSep {
+	case " / ", "/", "; ":
+	default:
 		artistSep = " / "
 	}
 	proposed := model.TagFields{
-		Title:       strings.TrimSpace(it.Title),
-		Artist:      strings.TrimSpace(strings.Join(it.Artists, artistSep)),
-		Album:       strings.TrimSpace(it.Album),
-		AlbumArtist: "",
-		Lyrics:      lyricsText,
+		Title:  strings.TrimSpace(it.Title),
+		Artist: strings.TrimSpace(strings.Join(it.Artists, artistSep)),
+		Album:  strings.TrimSpace(it.Album),
+		Lyrics: lyricsText,
 	}
 	if len(it.Artists) > 0 {
 		proposed.AlbumArtist = strings.TrimSpace(it.Artists[0])
@@ -878,120 +693,177 @@ func (m *Manager) processDownloadItem(ctx context.Context, job *model.DownloadJo
 		"album":        true,
 		"album_artist": true,
 		"lyrics":       strings.TrimSpace(lyricsText) != "",
-		"cover":        coverBlob != "",
+		"cover":        len(coverBytes) > 0,
 	}
 
-	targetRel := ""
-	conflictSkipped := false
-	missingMetadata := false
-	if proposed.Title == "" || proposed.Artist == "" {
-		missingMetadata = true
-		warnings = append(warnings, "元数据缺少歌名或歌手，无法计算归档路径，已保留在收件箱待人工处理")
-	} else {
-		targetRel = tagger.FormatOrganizeRelPath(tagger.OrganizeOptions{
-			Template:          job.Template,
-			PrimaryArtistOnly: false,
-		}, proposed, filepath.Base(inboxPath))
-		candidateAbs := filepath.Join(root.Path, filepath.FromSlash(targetRel))
-		if !pathInsideRoot(root.Path, candidateAbs) {
-			missingMetadata = true
-			warnings = append(warnings, "计算出的归档路径超出所选曲库根目录，已保留在收件箱")
-			targetRel = ""
-		} else if samePath(candidateAbs, inboxPath) {
-			targetRel = ""
-		} else if pathExists(candidateAbs) {
-			if job.ConflictPolicy == "rename" {
-				candidateAbs = uniqueTargetPath(candidateAbs)
-				rel, rerr := filepath.Rel(root.Path, candidateAbs)
-				if rerr != nil {
-					// Defensive: uniqueTargetPath always stays in the same directory.
-					missingMetadata = true
-					targetRel = ""
-				} else {
-					targetRel = filepath.ToSlash(rel)
-				}
-			} else {
-				targetRel = ""
-				if job.AutoArchive {
-					conflictSkipped = true
-					warnings = append(warnings, "目标位置已存在同名文件，已跳过自动归档，文件保留在收件箱")
-				} else {
-					warnings = append(warnings, "目标位置已存在同名文件，未设置自动归档目标，文件保留在收件箱")
-				}
-			}
-		}
+	nameBase := tagger.FormatOrganizeRelPath(tagger.OrganizeOptions{
+		Template:          "{artist} - {title}",
+		PrimaryArtistOnly: false,
+	}, proposed, filepath.Base(typedPath))
+	nameBase = filepath.Base(nameBase)
+	if nameBase == "" || nameBase == "." || nameBase == ".." {
+		nameBase = it.ID + ext
 	}
-
+	finalDownloadPath, err := uniqueDownloadPath(downloadDir, nameBase)
+	if err != nil {
+		return fmt.Errorf("分配下载文件名失败: %w", err)
+	}
+	it.Stage = "写入音频标签"
+	it.Progress = 84
+	m.saveItem(it)
+	if _, err := tagger.WriteAtomic(tagger.WriteRequest{
+		FilePath:          typedPath,
+		Tags:              proposed,
+		UpdateFields:      accepted,
+		CoverBytes:        coverBytes,
+		LyricsMode:        settings.LyricsMode,
+		ArtistSeparator:   settings.ArtistSeparator,
+		WriteMultiArtists: settings.WriteMultiArtists,
+		TargetPath:        finalDownloadPath,
+	}); err != nil {
+		_ = os.Remove(finalDownloadPath)
+		return fmt.Errorf("写入下载文件标签失败: %w", err)
+	}
+	it.DownloadPath = finalDownloadPath
+	it.TargetPath = finalDownloadPath
 	it.Warning = strings.Join(warnings, "；")
-	sourceLabel := "音乐下载 · " + it.Source
-	staged := model.StagedChange{
-		TrackID:        tr.ID,
-		Source:         sourceLabel,
-		Confidence:     100,
-		Proposed:       proposed,
-		AcceptedFields: accepted,
-		CoverTempBlob:  coverBlob,
-		TargetRelPath:  targetRel,
+	it.BytesDownloaded = fileSize(finalDownloadPath)
+	it.BytesTotal = it.BytesDownloaded
+	return nil
+}
+
+// ArchiveItem manually archives a downloaded item from a completed job.
+func (m *Manager) ArchiveItem(ctx context.Context, jobID, itemID, conflictOverride string) (model.DownloadJob, error) {
+	job, err := m.st.GetDownloadJob(jobID)
+	if err != nil {
+		return model.DownloadJob{}, err
 	}
-	it.Stage = "写入暂存区"
-	it.Progress = 82
-	if err := m.st.UpsertStagedChange(staged); err != nil {
-		discardUnstaged()
-		m.failDownloadItem(it, "STAGE_FAILED", "写入暂存区失败: "+err.Error())
-		m.saveItem(it)
-		return
+	if job == nil {
+		return model.DownloadJob{}, fmt.Errorf("下载任务不存在")
 	}
-	_ = m.st.UpdateTrackStatus(tr.ID, "staged", "下载完成，待归档", "", "", 100)
+	if job.Status != "completed" {
+		return *job, fmt.Errorf("只能对已结束的任务手动归档")
+	}
+	var it *model.DownloadItem
+	for i := range job.Items {
+		if job.Items[i].ID == itemID {
+			it = &job.Items[i]
+			break
+		}
+	}
+	if it == nil {
+		return *job, fmt.Errorf("下载条目不存在")
+	}
+	if strings.TrimSpace(it.DownloadPath) == "" {
+		return *job, fmt.Errorf("该条目没有待归档的下载文件")
+	}
+	if info, statErr := os.Stat(it.DownloadPath); statErr != nil || info.IsDir() {
+		return *job, fmt.Errorf("下载目录中的文件已不存在")
+	}
+	meta, err := tagger.ReadMetadata(it.DownloadPath)
+	if err != nil {
+		return *job, fmt.Errorf("读取下载文件失败: %w", err)
+	}
+	if strings.TrimSpace(meta.Tags.Title) == "" || strings.TrimSpace(meta.Tags.Artist) == "" {
+		return *job, fmt.Errorf("元数据缺少歌名或歌手，无法计算归档路径")
+	}
+	policy := job.ConflictPolicy
+	if conflictOverride == "skip" || conflictOverride == "rename" {
+		policy = conflictOverride
+	}
+	it.Stage = "手动归档"
+	it.Progress = 90
+	it.ErrorCode = ""
+	it.ErrorMessage = ""
 	m.saveItem(it)
-
-	if job.AutoArchive && targetRel != "" && !conflictSkipped && !missingMetadata {
-		it.Stage = "自动归档"
-		it.Progress = 88
-		m.saveItem(it)
-		batchID, cerr := m.commit(ctx, tr.ID)
-		if cerr != nil {
-			if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) || ctx.Err() != nil {
-				// Keep the staged inbox copy for manual review; cancellation must not lose data.
-				m.finalizeInterruptedItem(job.ID, it.ID)
-				return
-			}
-			m.failDownloadItem(it, "COMMIT_FAILED", "自动归档失败: "+cerr.Error())
-			m.saveItem(it)
-			return
+	res, aerr := m.archive(ctx, ArchiveRequest{
+		DownloadPath:   it.DownloadPath,
+		RootID:         job.RootID,
+		Template:       job.Template,
+		ConflictPolicy: policy,
+		Tags:           meta.Tags,
+	})
+	if aerr != nil {
+		if ctx.Err() != nil {
+			return *job, ctx.Err()
 		}
-		if current, e := m.st.GetTrack(tr.ID); e == nil && current != nil {
-			it.TargetPath = current.FilePath
+		if errors.Is(aerr, ErrArchiveConflict) {
+			it.ErrorCode = "TARGET_CONFLICT"
+			it.ErrorMessage = aerr.Error()
+			it.Stage = "目标同名冲突，文件保留在下载目录"
+		} else {
+			it.ErrorCode = "ARCHIVE_FAILED"
+			it.ErrorMessage = aerr.Error()
+			it.Stage = "手动归档失败，文件保留在下载目录"
 		}
-		it.CommitBatchID = batchID
-		it.Status = "done"
-		it.Stage = "已自动归档"
-		it.Progress = 100
-		it.ErrorCode = ""
-		it.ErrorMessage = ""
 		m.saveItem(it)
-		log.Info("下载并自动归档完成", "job_id", job.ID, "item_id", it.ID, "track_id", tr.ID, "path", it.TargetPath)
-		return
+		m.publishJob(job.ID)
+		return *job, aerr
 	}
-
+	it.Status = "done"
+	it.Stage = "已手动归档"
 	it.Progress = 100
-	switch {
-	case conflictSkipped:
-		it.Status = "skipped"
-		it.Stage = "冲突，保留在收件箱"
-		it.ErrorCode = "TARGET_CONFLICT"
-		it.ErrorMessage = "目标位置已存在同名文件"
-	case missingMetadata:
-		it.Status = "needs_review"
-		it.Stage = "已暂存到收件箱，等待人工处理"
-		it.ErrorCode = "METADATA_INCOMPLETE"
-		it.ErrorMessage = "元数据不足，无法自动归档"
-	default:
-		it.Status = "needs_review"
-		it.Stage = "已暂存到收件箱，等待人工提交"
-		it.ErrorCode = ""
-		it.ErrorMessage = ""
-	}
+	it.LocalTrackID = res.TrackID
+	it.TargetPath = res.TargetPath
+	it.DownloadPath = ""
+	it.CommitBatchID = res.BatchID
+	it.ErrorCode = ""
+	it.ErrorMessage = ""
 	m.saveItem(it)
+	m.publishJob(job.ID)
+	updated, err := m.st.GetDownloadJob(job.ID)
+	if err != nil {
+		return model.DownloadJob{}, err
+	}
+	if updated == nil {
+		return model.DownloadJob{}, fmt.Errorf("下载任务不存在")
+	}
+	return *updated, nil
+}
+
+func pathInsideOrEqual(parent, child string) bool {
+	absParent, err1 := filepath.Abs(parent)
+	absChild, err2 := filepath.Abs(child)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(absParent), filepath.Clean(absChild))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
+
+// NormalizeDownloadDir resolves an empty/relative setting and enforces that the
+// download workspace never overlaps a library root.
+func NormalizeDownloadDir(st *store.Store, configured string) (string, error) {
+	dir := strings.TrimSpace(configured)
+	if dir == "" {
+		dir = filepath.Join(st.DataDir(), "downloads")
+	} else if !filepath.IsAbs(dir) {
+		dir = filepath.Join(st.DataDir(), dir)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	roots, err := st.ListRoots()
+	if err != nil {
+		return "", err
+	}
+	for _, r := range roots {
+		if pathInsideOrEqual(r.Path, abs) || pathInsideOrEqual(abs, r.Path) {
+			return "", fmt.Errorf("下载目录不能与曲库根目录重叠：%s 与 %s", abs, r.Path)
+		}
+	}
+	return abs, nil
+}
+
+// ResolveDownloadDir returns the effective download workspace for new downloads.
+func ResolveDownloadDir(st *store.Store) (string, error) {
+	settings, _ := st.GetSettings()
+	return NormalizeDownloadDir(st, settings.DownloadDir)
 }
 
 func pathInsideRoot(rootPath, target string) bool {
@@ -1012,75 +884,42 @@ func pathExists(p string) bool {
 	return err == nil
 }
 
-func samePath(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	return ca == cb || strings.EqualFold(ca, cb)
-}
-
-func uniqueTargetPath(target string) string {
-	ext := filepath.Ext(target)
-	stem := strings.TrimSuffix(target, ext)
-	for n := 2; n < 1000; n++ {
-		cand := fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		if !pathExists(cand) {
-			return cand
-		}
-	}
-	return target
-}
-
-func uniqueInboxPath(inboxDir, base, ext string) (string, error) {
-	name := "download-" + base
+func uniqueDownloadPath(dir, baseName string) (string, error) {
+	ext := filepath.Ext(baseName)
+	stem := strings.TrimSuffix(baseName, ext)
 	for n := 1; n < 1000; n++ {
-		candName := name + ext
+		name := baseName
 		if n > 1 {
-			candName = fmt.Sprintf("%s (%d)%s", name, n, ext)
+			name = fmt.Sprintf("%s (%d)%s", stem, n, ext)
 		}
-		cand := filepath.Join(inboxDir, candName)
+		cand := filepath.Join(dir, name)
 		if _, err := os.Stat(cand); os.IsNotExist(err) {
 			return cand, nil
-		} else if err != nil && !os.IsNotExist(err) {
+		} else if err != nil {
 			return "", err
 		}
 	}
-	return "", fmt.Errorf("无法在收件箱中分配唯一文件名")
+	return "", fmt.Errorf("无法分配唯一下载文件名")
 }
 
-func fetchArtworkBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, allowPrivate bool) ([]byte, *ProviderError) {
-	if _, err := validateMediaURL(rawURL, allowPrivate); err != nil {
-		return nil, newProviderError(ErrUnsupported, "UNSAFE_URL", "封面地址不安全或不受支持: "+err.Error(), 0)
+func fileSize(path string) int64 {
+	if info, err := os.Stat(path); err == nil {
+		return info.Size()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	return 0
+}
+
+func findRootByID(st *store.Store, rootID string) (*model.LibraryRoot, error) {
+	roots, err := st.ListRoots()
 	if err != nil {
-		return nil, newProviderError(ErrUnsupported, "BAD_ARTWORK_URL", err.Error(), 0)
+		return nil, err
 	}
-	req.Header.Set("User-Agent", "TagFlow/0.1 (music downloader)")
-	resp, err := client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, canceledProviderError()
+	for i := range roots {
+		if roots[i].ID == rootID {
+			return &roots[i], nil
 		}
-		return nil, newProviderError(ErrTemporary, "ARTWORK_NETWORK", "封面下载失败: "+err.Error(), 0)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, newProviderError(ErrTemporary, "ARTWORK_HTTP", fmt.Sprintf("封面下载失败 (HTTP %d)", resp.StatusCode), 0)
-	}
-	if resp.ContentLength > maxBytes {
-		return nil, newProviderError(ErrUnsupported, "ARTWORK_SIZE_LIMIT", "封面图片超过体积限制", 0)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, newProviderError(ErrTemporary, "ARTWORK_READ", "读取封面失败: "+err.Error(), 0)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, newProviderError(ErrUnsupported, "ARTWORK_SIZE_LIMIT", "封面图片超过体积限制", 0)
-	}
-	if len(data) == 0 {
-		return nil, newProviderError(ErrInvalidResponse, "ARTWORK_EMPTY", "封面图片为空", 0)
-	}
-	return data, nil
+	return nil, fmt.Errorf("目标曲库根目录不存在")
 }
 
 var reDownloadLrcLine = regexp.MustCompile(`^(\[\d{2}:\d{2}(?:\.\d{1,3})?\])(.*)$`)
@@ -1114,4 +953,63 @@ func mergeDownloadLyrics(orig, trans string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+func writeStreamToFile(ctx context.Context, r io.Reader, destPath string, maxBytes, totalHint int64, onProgress func(downloaded, total int64)) (int64, error) {
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 0, fmt.Errorf("创建下载临时文件失败: %w", err)
+	}
+	defer out.Close()
+	buf := make([]byte, 64*1024)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if written+int64(n) > maxBytes {
+				return written, fmt.Errorf("音频文件超过允许的最大体积")
+			}
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				return written, fmt.Errorf("写入下载临时文件失败: %w", werr)
+			}
+			written += int64(n)
+			if onProgress != nil {
+				onProgress(written, totalHint)
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			return written, fmt.Errorf("下载中断: %w", rerr)
+		}
+	}
+	if written == 0 {
+		return 0, fmt.Errorf("音频服务器返回空内容")
+	}
+	if err := out.Sync(); err != nil {
+		return written, fmt.Errorf("同步下载文件失败: %w", err)
+	}
+	return written, nil
+}
+
+func cleanImportKeyword(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	lastSpace := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if !lastSpace {
+				b.WriteRune(' ')
+			}
+			lastSpace = true
+			continue
+		}
+		lastSpace = false
+		b.WriteRune(r)
+	}
+	return b.String()
 }

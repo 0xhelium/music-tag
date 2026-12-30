@@ -22,6 +22,7 @@
 - `artists`：歌手头像缓存与导出路径记录
 - `download_imports` & `download_import_items`：歌名解析批次、候选与用户选定结果（持久化，刷新不丢）
 - `download_jobs` & `download_items`：下载队列、下载/校验/收件箱/归档进度、Provider 引用与本地曲目关联
+- `provider_instances`：Provider 实例名称、启用状态与配置（敏感字段不回显）；Provider 包及多平台程序保存在数据目录 `providers/` 下
 - `users` & `sessions`：管理员密码哈希（PBKDF2-SHA256）与持久化会话表
 
 ---
@@ -58,10 +59,16 @@
 - `GET /api/artist?name=` / `GET /api/artist/avatar?name=` / `POST /api/artist/scrape?name=` / `POST /api/artist/avatar?name=` / `POST /api/artist/export?name=` / `POST /api/artists/batch-scrape`
 
 ### 歌名批量下载
-- `GET /api/download/providers` — Provider 能力、音源、音质选项与限流声明
+- `GET /api/download/providers` — 已启用 Provider 实例的能力、音源、音质与当前下载工作目录
+- `GET /api/download/provider-types` — 已安装 Provider 包列表（含当前平台）
+- `POST /api/download/provider-types/upload` — 上传 Provider 包（ZIP，管理员安装后独立进程运行）
+- `DELETE /api/download/provider-types/{pluginId}` — 卸载 Provider 包（存在实例时拒绝）
+- `GET/POST /api/download/provider-instances`、`PUT/DELETE /api/download/provider-instances/{id}` — Provider 实例与配置管理
+- `POST /api/download/provider-instances/{id}/test` — Provider 连接测试
 - `POST /api/download/imports` / `GET /api/download/imports` / `GET /api/download/imports/{id}` — 创建和查看歌名解析批次
 - `POST /api/download/imports/{id}/items/{itemId}/select` — 确认/更换候选曲目
 - `POST /api/download/imports/{id}/items/{itemId}/retry` — 修改关键字并重新搜索单条
 - `POST /api/download/jobs` / `GET /api/download/jobs` / `GET /api/download/jobs/{id}` — 创建和查看下载任务
 - `POST /api/download/jobs/{id}/pause|resume|cancel|retry-failed` — 暂停、继续、取消与失败重试
-- 下载页位于独立路由 `/download`；当前仅支持歌名列表批量解析，不含外部歌单解析
+- `POST /api/download/jobs/{id}/items/{itemId}/archive` — 将下载工作目录中的待归档文件按模板移入曲库（可覆盖冲突策略）
+- 下载页位于独立路由 `/download`；下载中与待归档文件位于独立下载工作目录，不写入曲库根目录。当前仅支持歌名列表批量解析，不含外部歌单解析

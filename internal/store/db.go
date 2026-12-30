@@ -291,6 +291,7 @@ CREATE TABLE IF NOT EXISTS download_items (
 	bytes_downloaded INTEGER NOT NULL DEFAULT 0,
 	bytes_total INTEGER NOT NULL DEFAULT 0,
 	local_track_id TEXT NOT NULL DEFAULT '',
+	download_path TEXT NOT NULL DEFAULT '',
 	target_path TEXT NOT NULL DEFAULT '',
 	commit_batch_id TEXT NOT NULL DEFAULT '',
 	error_code TEXT NOT NULL DEFAULT '',
@@ -302,6 +303,18 @@ CREATE TABLE IF NOT EXISTS download_items (
 
 CREATE INDEX IF NOT EXISTS idx_download_items_job ON download_items(job_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_download_items_import_item ON download_items(import_item_id);
+
+CREATE TABLE IF NOT EXISTS provider_instances (
+	id TEXT PRIMARY KEY,
+	plugin_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	config_json TEXT NOT NULL DEFAULT '{}',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_instances_plugin ON provider_instances(plugin_id);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -310,6 +323,7 @@ CREATE INDEX IF NOT EXISTS idx_download_items_import_item ON download_items(impo
 	_, _ = s.db.Exec(`ALTER TABLE tracks ADD COLUMN filename_mismatch INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE tracks ADD COLUMN mismatch_detail TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE staged_changes ADD COLUMN target_rel_path TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE download_items ADD COLUMN download_path TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 

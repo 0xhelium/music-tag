@@ -18,7 +18,7 @@
 - **华语优先多源字段级融合 + URL 逃生舱**：内置 **网易云音乐**（华语主力 + 原文/翻译双语 LRC 歌词）、**Apple Music**（1200×1200 高清封面）、**MusicBrainz**（原版专辑/年份）、**QQ音乐**、**LRCLIB**；冷门歌/OST 直接贴专辑或单曲链接定向抓取。
 - **文件名/标签冲突检测 + AI 研判 + 可选声学指纹**：自动捞出文件名与内嵌标签不一致的曲目，刮削时启用双线索交叉验证；支持接入 OpenAI 兼容 AI（**DeepSeek / 通义千问 / 本地 Ollama**）仲裁脏名与冲突，以及可选 `fpcalc` + AcoustID 声学指纹听歌识曲。
 - **按歌手 / 专辑整理归档（含迁移后目录树预览 + 零拷贝移动）**：支持在弹窗内实时预览**迁移后的虚拟文件夹树**与逐首路径 Diff；纯目录整理/重命名自动走同盘零拷贝 `os.Rename`，百首无损秒级完成，并同步迁移同名 `.lrc`、清理空目录且支持完整回滚。
-- **歌名批量下载与自动归档**：独立「下载」页面支持粘贴歌名列表，逐首搜索匹配并回显候选；后台按上游限流排队下载，校验后进入收件箱，再按归档模板自动落盘。下载源以 `Provider` 契约隔离，默认不覆盖已有文件，并复用同一提交锁与回滚历史。
+- **歌名批量下载、Provider 插件与自动归档**：独立「下载」页面支持粘贴歌名列表，逐首搜索匹配并回显候选；下载中及待归档文件只写入独立下载挂载目录，不污染曲库。下载源为可上传的可执行 Provider 包，经回环协议在独立进程运行，不预装任何 Provider；官方 `gdstudio` 包位于 `providers/gdstudio/`。开启自动归档后校验、写入标签并原子移入曲库，默认不覆盖已有文件并复用同一提交锁与回滚历史。
 - **四维度曲库浏览 & 歌手封面管理**：支持按 **智能视图（含缺封面 / 低画质封面 / 缺歌词 / 名标冲突）**、**可折叠目录树**、**专辑**、**歌手** 四维度浏览；内置歌手头像刮取（网易云 + Deezer）、本地上传与一键导出 `artist.jpg` / `folder.jpg` 适配 Navidrome / Jellyfin。
 - **双端与移动端友好**：内置登录认证（PBKDF2-SHA256 + `HttpOnly` 会话 + 防爆破限流）、拖拽上传音乐到指定已有目录、浅色 / 深色 / 跟随系统主题、手机端自适应三栏切换、结构化日志轮转与网页实时系统日志台。
 
@@ -47,12 +47,14 @@ services:
       - TAGFLOW_ADDR=:8787
       - TAGFLOW_DATA_DIR=/data
       - TAGFLOW_MUSIC_DIRS=/music
+      - TAGFLOW_DOWNLOAD_DIR=/downloads
       - TAGFLOW_LOG_LEVEL=info
       # 可选：首次启动预置管理员账号（留空则在网页首次访问时创建）
       # - TAGFLOW_AUTH_USER=admin
       # - TAGFLOW_AUTH_PASS=your-strong-password
     volumes:
       - ./data:/data
+      - ./downloads:/downloads
       - /path/to/your/music:/music
 ```
 
@@ -103,6 +105,7 @@ go build -trimpath -ldflags="-s -w" -o .\bin\tagflow.exe .\cmd\tagflow
 | `-addr` | `TAGFLOW_ADDR` | `:8787` | HTTP 监听地址 |
 | `-data` | `TAGFLOW_DATA_DIR` | `./data` 或 `.tagflow-data` | SQLite 索引、Undo 快照、封面缓存与日志目录 |
 | `-music` | `TAGFLOW_MUSIC_DIRS` | 空 | 启动时自动注册并扫描的音乐目录（环境变量多目录用系统路径分隔符分隔） |
+| `-downloads` | `TAGFLOW_DOWNLOAD_DIR` | `<数据目录>/downloads` | 独立下载工作目录；下载中、待归档文件只写入这里，不能与曲库根目录重叠 |
 | `-open` | `TAGFLOW_OPEN_BROWSER` | `false` (`1` 开启) | 启动后自动打开本机浏览器 |
 | `-no-auth` | `TAGFLOW_DISABLE_AUTH` | `false` (`1` 关闭) | 关闭登录验证（仅限受信任的纯本机单人使用） |
 | — | `TAGFLOW_AUTH_USER` / `TAGFLOW_AUTH_PASS` | 空 | 首次启动预置管理员用户名与密码（密码 ≥ 6 位） |
@@ -141,6 +144,7 @@ go build -trimpath -ldflags="-s -w" -o .\bin\tagflow.exe .\cmd\tagflow
 - [歌手封面管理与 Navidrome / Jellyfin 联动](./docs/wiki/Artist-Artwork-and-Players.md)
 - [系统架构、数据模型与 API 参考](./docs/wiki/API-and-Architecture.md)
 - [歌名批量下载与自动归档](./docs/wiki/Music-Downloads.md)
+- [gdstudio 独立 Provider 与接入协议](./providers/gdstudio/README.md)
 - [常见问题与日志排查](./docs/wiki/FAQ-and-Troubleshooting.md)
 
 ---
@@ -151,7 +155,7 @@ go build -trimpath -ldflags="-s -w" -o .\bin\tagflow.exe .\cmd\tagflow
 cmd/tagflow/          CLI 入口、启动器与信号优雅退出
 internal/
 ├── api/              REST API、SSE 推送、鉴权中间件、上传、归档预览、AI 与歌手接口
-├── download/         下载 Provider 契约、gdstudio 适配器、限流队列、名称匹配与自动归档
+├── download/         下载内核、Provider 宿主/协议/安装包管理、名称匹配、归档与撤销
 ├── config/           运行配置与环境变量解析
 ├── jobs/             持久化批量刮削任务调度器（并发/暂停/超时熔断/SSE 广播）
 ├── logger/           结构化 slog 日志（stdout + 10MB 轮转文件 + 内存环形缓冲）
@@ -162,6 +166,7 @@ internal/
 ├── tagger/           TagLib WASM 原子标签写入、零拷贝归档移动与空目录清理
 └── webui/            go:embed 内嵌 React 生产构建产物
 frontend/             React 19 + TypeScript + Vite + Tailwind CSS v4 + TanStack Virtual
+providers/gdstudio/   独立 gdstudio Provider 模块、协议说明与打包脚本（不编译进主程序）
 ```
 
 ---
@@ -176,6 +181,11 @@ go vet ./...
 # 前端开发模式（自动代理 /api 到 127.0.0.1:8787）
 go run ./cmd/tagflow -addr 127.0.0.1:8787
 pnpm --dir frontend dev
+
+# 独立 gdstudio Provider 测试与打包
+cd providers/gdstudio
+go test ./...
+pwsh ./build.ps1 -Version 1.0.0
 ```
 
 ## License

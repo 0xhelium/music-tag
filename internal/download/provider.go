@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
@@ -49,11 +50,6 @@ type ResolveRequest struct {
 	QualityID string
 }
 
-type DownloadResource struct {
-	URL     string
-	Headers map[string]string
-}
-
 type AudioInfo struct {
 	BitrateKbps int
 	FormatHint  string
@@ -61,8 +57,10 @@ type AudioInfo struct {
 }
 
 type DownloadPlan struct {
-	Resources []DownloadResource
-	Audio     AudioInfo
+	// StreamToken is an opaque, short-lived handle understood by the provider session.
+	// It never contains upstream credentials.
+	StreamToken string
+	Audio       AudioInfo
 }
 
 type Lyrics struct {
@@ -114,12 +112,14 @@ func (e *ProviderError) retryable() bool {
 	}
 }
 
-// Provider is the only boundary that knows an upstream music API.
-// Implementations translate source-specific protocols into the shared models above.
-type Provider interface {
-	Descriptor() ProviderDescriptor
-	Search(ctx context.Context, req SearchRequest) ([]model.DownloadCandidate, *ProviderError)
-	Resolve(ctx context.Context, req ResolveRequest) (*DownloadPlan, *ProviderError)
-	FetchLyrics(ctx context.Context, source, lyricID string) (*Lyrics, *ProviderError)
-	FetchArtworkURL(ctx context.Context, source, picID string) (string, *ProviderError)
+// Gateway is the core-facing interface implemented by the out-of-process provider host.
+// The download engine never sees source-specific HTTP details or credentials.
+type Gateway interface {
+	Descriptor(instanceID string) (ProviderDescriptor, error)
+	Search(ctx context.Context, instanceID string, req SearchRequest) ([]model.DownloadCandidate, *ProviderError)
+	Resolve(ctx context.Context, instanceID string, req ResolveRequest) (*DownloadPlan, *ProviderError)
+	OpenStream(ctx context.Context, instanceID string, plan *DownloadPlan) (io.ReadCloser, *ProviderError)
+	FetchLyrics(ctx context.Context, instanceID, source, lyricID string) (*Lyrics, *ProviderError)
+	FetchArtwork(ctx context.Context, instanceID, source, picID string) ([]byte, *ProviderError)
+	Test(ctx context.Context, instanceID string) (string, *ProviderError)
 }

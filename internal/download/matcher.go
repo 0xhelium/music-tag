@@ -5,7 +5,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/tagflow/music-tag/internal/model"
 	"github.com/tagflow/music-tag/internal/scraper"
@@ -154,23 +153,4 @@ func RankCandidates(keyword string, candidates []model.DownloadCandidate) ([]mod
 		return out, -1, "ambiguous"
 	}
 	return out, -1, "not_found"
-}
-
-// cleanImportKeyword performs a final whitespace cleanup without altering the user's wording.
-func cleanImportKeyword(s string) string {
-	s = strings.TrimSpace(s)
-	var b strings.Builder
-	lastSpace := false
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			if !lastSpace {
-				b.WriteRune(' ')
-			}
-			lastSpace = true
-			continue
-		}
-		lastSpace = false
-		b.WriteRune(r)
-	}
-	return b.String()
 }

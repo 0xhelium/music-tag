@@ -10,9 +10,11 @@ import type {
   CommitBatch,
   DownloadImport,
   DownloadJob,
+  DownloadProviderInstance,
   DownloadProviderDescriptor,
   DuplicatesResponse,
   FieldAcceptance,
+  InstalledDownloadProvider,
   LibraryRoot,
   OrganizePreviewResult,
   SystemCapabilities,
@@ -315,7 +317,57 @@ export const api = {
   },
 
   downloadProviders: () =>
-    request<{ providers: DownloadProviderDescriptor[] }>('/api/download/providers'),
+    request<{ providers: DownloadProviderDescriptor[]; download_dir?: string }>('/api/download/providers'),
+  listDownloadProviderTypes: () =>
+    request<{ providers: InstalledDownloadProvider[]; platform: string }>('/api/download/provider-types'),
+  uploadDownloadProviderPackage: async (file: File): Promise<InstalledDownloadProvider> => {
+    const fd = new FormData();
+    fd.append('package', file, file.name);
+    const res = await fetch('/api/download/provider-types/upload', {
+      method: 'POST',
+      credentials: 'include',
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401) window.dispatchEvent(new CustomEvent('tagflow:unauthorized'));
+      throw new Error(data.error || `上传 Provider 包失败 (${res.status})`);
+    }
+    return data as InstalledDownloadProvider;
+  },
+  uninstallDownloadProviderPackage: (pluginId: string) =>
+    request<{ ok: boolean }>(`/api/download/provider-types/${encodeURIComponent(pluginId)}`, { method: 'DELETE' }),
+  listDownloadProviderInstances: () =>
+    request<{ instances: DownloadProviderInstance[] }>('/api/download/provider-instances'),
+  createDownloadProviderInstance: (payload: {
+    plugin_id: string;
+    name?: string;
+    config: Record<string, string>;
+    enabled?: boolean;
+  }) =>
+    request<DownloadProviderInstance>('/api/download/provider-instances', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateDownloadProviderInstance: (
+    id: string,
+    payload: { name?: string; config?: Record<string, string>; enabled?: boolean }
+  ) =>
+    request<DownloadProviderInstance>(`/api/download/provider-instances/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteDownloadProviderInstance: (id: string) =>
+    request<{ ok: boolean }>(`/api/download/provider-instances/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testDownloadProviderInstance: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/api/download/provider-instances/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+  archiveDownloadJobItem: (jobId: string, itemId: string, conflictPolicy?: 'skip' | 'rename') =>
+    request<DownloadJob>(
+      `/api/download/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(itemId)}/archive`,
+      { method: 'POST', body: JSON.stringify(conflictPolicy ? { conflict_policy: conflictPolicy } : {}) }
+    ),
   createDownloadImport: (payload: { source: string; text: string; split_mode?: 'auto' | 'lines'; provider_id?: string }) =>
     request<DownloadImport>('/api/download/imports', {
       method: 'POST',

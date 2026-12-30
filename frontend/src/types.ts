@@ -221,6 +221,7 @@ export interface AppSettings {
   subsonic_user: string;
   subsonic_password: string;
   http_proxy: string;
+  download_dir: string;
   ai_base_url: string;
   ai_api_key: string;
   ai_model: string;
@@ -491,6 +492,7 @@ export interface DownloadJobItem {
   bytes_downloaded: number;
   bytes_total: number;
   local_track_id?: string;
+  download_path?: string;
   target_path?: string;
   commit_batch_id?: string;
   error_code?: string;
@@ -519,6 +521,75 @@ export interface DownloadJob {
   skipped_count: number;
   review_count: number;
   items?: DownloadJobItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DownloadProviderConfigOption {
+  value: string;
+  label: string;
+}
+
+export interface DownloadProviderConfigField {
+  key: string;
+  label: string;
+  type: 'text' | 'url' | 'password' | 'number' | 'boolean' | 'select';
+  required?: boolean;
+  secret?: boolean;
+  env_allowed?: boolean;
+  default?: string;
+  placeholder?: string;
+  help?: string;
+  options?: DownloadProviderConfigOption[];
+}
+
+export interface DownloadProviderExecutable {
+  path: string;
+  sha256: string;
+  args?: string[];
+}
+
+export interface DownloadProviderManifest {
+  manifest_version: number;
+  id: string;
+  name: string;
+  version: string;
+  protocol: string;
+  description?: string;
+  capabilities: string[];
+  sources: DownloadSourceOption[];
+  qualities: DownloadQualityOption[];
+  default_quality: string;
+  rate_rules?: DownloadRateRule[];
+  config_fields?: DownloadProviderConfigField[];
+  executables: Record<string, DownloadProviderExecutable>;
+}
+
+export interface InstalledDownloadProvider {
+  manifest: DownloadProviderManifest;
+  installed_at: string;
+  platform_supported: boolean;
+  current_platform: string;
+}
+
+export interface DownloadProviderInstance {
+  id: string;
+  plugin_id: string;
+  plugin_name: string;
+  plugin_version: string;
+  plugin_installed: boolean;
+  platform_ok: boolean;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  config: Record<string, string>;
+  secrets_set: string[];
+  config_fields: DownloadProviderConfigField[];
+  sources: DownloadSourceOption[];
+  qualities: DownloadQualityOption[];
+  default_quality: string;
+  rate_rules: DownloadRateRule[];
+  capabilities: string[];
   created_at: string;
   updated_at: string;
 }

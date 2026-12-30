@@ -27,8 +27,8 @@
    - Navidrome / Subsonic 自动增量扫描联动
 5. **[歌名批量下载与自动归档](Music-Downloads)**
    - 歌名列表拆分与候选确认、后台限流队列
-   - 收件箱 → 自动暂存 → 自动归档与撤销
-   - Provider 契约与扩展新下载接口
+   - 独立下载挂载目录、手动/自动归档与撤销
+   - 上传可执行 Provider 包、独立进程协议与实例配置
 6. **[系统架构与 API 参考](API-and-Architecture)**
    - 目录结构与纯 Go 零 CGO 技术选型
    - SQLite WAL + FTS5 核心数据表

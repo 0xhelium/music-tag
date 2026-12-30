@@ -1,4 +1,4 @@
-package download
+package main
 
 import (
 	"context"
@@ -6,31 +6,35 @@ import (
 	"time"
 )
 
-// RateLimiter enforces a provider's shared sliding-window limits.
-// A call acquires a slot when it starts; failed upstream calls still count as requests.
+type RateRule struct {
+	Window time.Duration
+	Limit  int
+}
+
+// RateLimiter is shared by every upstream API call made by this provider process.
 type RateLimiter struct {
 	mu           sync.Mutex
 	rules        []RateRule
 	events       []time.Time
 	blockedUntil time.Time
-	margin       time.Duration
 }
 
 func NewRateLimiter(rules []RateRule) *RateLimiter {
-	cp := make([]RateRule, 0, len(rules))
-	for _, r := range rules {
-		if r.WindowSeconds > 0 && r.Limit > 0 {
-			cp = append(cp, r)
-		}
-	}
-	return &RateLimiter{rules: cp, margin: 250 * time.Millisecond}
+	return &RateLimiter{rules: append([]RateRule(nil), rules...)}
 }
 
-// Wait blocks until every declared window allows one more request, then records the request start.
+func DefaultRateRules() []RateRule {
+	return []RateRule{
+		{Window: 10 * time.Second, Limit: 5},
+		{Window: 60 * time.Second, Limit: 10},
+	}
+}
+
 func (l *RateLimiter) Wait(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
+	const margin = 250 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -39,8 +43,7 @@ func (l *RateLimiter) Wait(ctx context.Context) error {
 		now := time.Now()
 		maxWindow := time.Duration(0)
 		for _, rule := range l.rules {
-			w := time.Duration(rule.WindowSeconds)*time.Second + l.margin
-			if w > maxWindow {
+			if w := rule.Window + margin; w > maxWindow {
 				maxWindow = w
 			}
 		}
@@ -55,13 +58,12 @@ func (l *RateLimiter) Wait(ctx context.Context) error {
 			}
 			l.events = l.events[:keep]
 		}
-
 		wait := time.Duration(0)
 		if now.Before(l.blockedUntil) {
 			wait = l.blockedUntil.Sub(now)
 		}
 		for _, rule := range l.rules {
-			window := time.Duration(rule.WindowSeconds)*time.Second + l.margin
+			window := rule.Window + margin
 			cutoff := now.Add(-window)
 			count := 0
 			for _, e := range l.events {
@@ -74,8 +76,7 @@ func (l *RateLimiter) Wait(ctx context.Context) error {
 				if idx < 0 {
 					idx = 0
 				}
-				next := l.events[idx].Add(window)
-				if d := next.Sub(now); d > wait {
+				if d := l.events[idx].Add(window).Sub(now); d > wait {
 					wait = d
 				}
 			}
@@ -86,7 +87,6 @@ func (l *RateLimiter) Wait(ctx context.Context) error {
 			return nil
 		}
 		l.mu.Unlock()
-
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -97,7 +97,6 @@ func (l *RateLimiter) Wait(ctx context.Context) error {
 	}
 }
 
-// Pause applies a shared cooldown after upstream rate-limit/busy/overload responses.
 func (l *RateLimiter) Pause(d time.Duration) {
 	if l == nil || d <= 0 {
 		return

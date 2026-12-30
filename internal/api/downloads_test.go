@@ -28,25 +28,26 @@ import (
 	"github.com/tagflow/music-tag/internal/tagger"
 )
 
-type fakeDownloadProvider struct {
-	audioBaseURL string
-	failResolve  atomic.Bool
+type fakeDownloadGateway struct {
+	wavBytes    []byte
+	pngBytes    []byte
+	failResolve atomic.Bool
 }
 
-func (f *fakeDownloadProvider) Descriptor() download.ProviderDescriptor {
+func (f *fakeDownloadGateway) Descriptor(instanceID string) (download.ProviderDescriptor, error) {
 	return download.ProviderDescriptor{
-		ID:             "fake-music",
+		ID:             instanceID,
 		Name:           "测试下载源",
-		Version:        "1",
+		Version:        "test-1",
 		DefaultQuality: "320",
 		Sources:        []download.SourceOption{{Key: "mock", Name: "Mock"}},
 		Qualities:      []download.QualityOption{{ID: "320", Label: "320K", BitrateKbps: 320}},
-		Capabilities:   []string{"search", "download", "lyrics", "cover"},
-	}
+		Capabilities:   []string{"search", "download", "lyrics", "artwork", "test"},
+	}, nil
 }
 
-func (f *fakeDownloadProvider) Search(ctx context.Context, req download.SearchRequest) ([]model.DownloadCandidate, *download.ProviderError) {
-	base := model.DownloadCandidate{ProviderID: "fake-music", Source: "mock"}
+func (f *fakeDownloadGateway) Search(ctx context.Context, instanceID string, req download.SearchRequest) ([]model.DownloadCandidate, *download.ProviderError) {
+	base := model.DownloadCandidate{ProviderID: instanceID, Source: "mock"}
 	switch strings.TrimSpace(req.Keyword) {
 	case "晴天":
 		c := base
@@ -64,22 +65,30 @@ func (f *fakeDownloadProvider) Search(ctx context.Context, req download.SearchRe
 	}
 }
 
-func (f *fakeDownloadProvider) Resolve(ctx context.Context, req download.ResolveRequest) (*download.DownloadPlan, *download.ProviderError) {
+func (f *fakeDownloadGateway) Resolve(ctx context.Context, instanceID string, req download.ResolveRequest) (*download.DownloadPlan, *download.ProviderError) {
 	if f.failResolve.Load() {
 		return nil, &download.ProviderError{Kind: download.ErrUnsupported, Code: "TEST_FAIL", Message: "模拟上游拒绝"}
 	}
 	return &download.DownloadPlan{
-		Resources: []download.DownloadResource{{URL: f.audioBaseURL + "/audio.wav"}},
-		Audio:     download.AudioInfo{BitrateKbps: 320},
+		StreamToken: "test-stream",
+		Audio:       download.AudioInfo{BitrateKbps: 320},
 	}, nil
 }
 
-func (f *fakeDownloadProvider) FetchLyrics(ctx context.Context, source, lyricID string) (*download.Lyrics, *download.ProviderError) {
+func (f *fakeDownloadGateway) OpenStream(ctx context.Context, instanceID string, plan *download.DownloadPlan) (io.ReadCloser, *download.ProviderError) {
+	return io.NopCloser(bytes.NewReader(f.wavBytes)), nil
+}
+
+func (f *fakeDownloadGateway) FetchLyrics(ctx context.Context, instanceID, source, lyricID string) (*download.Lyrics, *download.ProviderError) {
 	return &download.Lyrics{Text: "[00:00.00]测试下载歌词"}, nil
 }
 
-func (f *fakeDownloadProvider) FetchArtworkURL(ctx context.Context, source, picID string) (string, *download.ProviderError) {
-	return f.audioBaseURL + "/cover.png", nil
+func (f *fakeDownloadGateway) FetchArtwork(ctx context.Context, instanceID, source, picID string) ([]byte, *download.ProviderError) {
+	return f.pngBytes, nil
+}
+
+func (f *fakeDownloadGateway) Test(ctx context.Context, instanceID string) (string, *download.ProviderError) {
+	return "模拟下载源连接正常", nil
 }
 
 func makeTestWAVBytes() []byte {
@@ -121,7 +130,17 @@ func makeTestCoverPNG() []byte {
 	return buf.Bytes()
 }
 
-func newDownloadTestServer(t *testing.T) (*httptest.Server, *store.Store, model.LibraryRoot, *fakeDownloadProvider, *Server) {
+type downloadTestEnv struct {
+	ts          *httptest.Server
+	st          *store.Store
+	root        model.LibraryRoot
+	downloadDir string
+	gateway     *fakeDownloadGateway
+	instance    model.ProviderInstance
+	srv         *Server
+}
+
+func newDownloadTestServer(t *testing.T) downloadTestEnv {
 	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -132,26 +151,22 @@ func newDownloadTestServer(t *testing.T) (*httptest.Server, *store.Store, model.
 	if err != nil {
 		t.Fatalf("add root: %v", err)
 	}
-
-	wavBytes := makeTestWAVBytes()
-	pngBytes := makeTestCoverPNG()
-	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/audio.wav":
-			w.Header().Set("Content-Type", "audio/wav")
-			_, _ = w.Write(wavBytes)
-		case "/cover.png":
-			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(pngBytes)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(media.Close)
-	provider := &fakeDownloadProvider{audioBaseURL: media.URL}
+	downloadDir := t.TempDir()
+	settings, _ := st.GetSettings()
+	settings.DownloadDir = downloadDir
+	if err := st.SaveSettings(settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+	inst, err := st.CreateProviderInstance(model.ProviderInstance{
+		PluginID: "fake-music", Name: "测试下载源", Enabled: true, Config: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create provider instance: %v", err)
+	}
+	provider := &fakeDownloadGateway{wavBytes: makeTestWAVBytes(), pngBytes: makeTestCoverPNG()}
 	eng := scraper.NewEngine("")
 	jm := jobs.NewManager(st, eng, 2, 15)
-	srv := newServerWithDownloads(st, eng, jm, provider, download.WithMediaClient(http.DefaultClient))
+	srv := newServerWithGateway(st, eng, jm, provider, nil)
 	srv.SetAuthEnabled(false)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(func() {
@@ -159,7 +174,7 @@ func newDownloadTestServer(t *testing.T) (*httptest.Server, *store.Store, model.
 		srv.Close()
 		_ = st.Close()
 	})
-	return ts, st, root, provider, srv
+	return downloadTestEnv{ts: ts, st: st, root: root, downloadDir: downloadDir, gateway: provider, instance: inst, srv: srv}
 }
 
 func doJSONRequest(t *testing.T, method, url string, body any, out any) int {
@@ -198,8 +213,12 @@ func waitDownloadImportReady(t *testing.T, baseURL, importID string) model.Downl
 	deadline := time.Now().Add(8 * time.Second)
 	var last model.DownloadImport
 	for time.Now().Before(deadline) {
-		code := doJSONRequest(t, http.MethodGet, baseURL+"/api/download/imports/"+importID, nil, &last)
-		if code == http.StatusOK && last.Status == "ready" {
+		var current model.DownloadImport
+		code := doJSONRequest(t, http.MethodGet, baseURL+"/api/download/imports/"+importID, nil, &current)
+		if code == http.StatusOK {
+			last = current
+		}
+		if code == http.StatusOK && current.Status == "ready" {
 			return last
 		}
 		time.Sleep(30 * time.Millisecond)
@@ -213,8 +232,12 @@ func waitDownloadJobCompleted(t *testing.T, baseURL, jobID string) model.Downloa
 	deadline := time.Now().Add(12 * time.Second)
 	var last model.DownloadJob
 	for time.Now().Before(deadline) {
-		code := doJSONRequest(t, http.MethodGet, baseURL+"/api/download/jobs/"+jobID, nil, &last)
-		if code == http.StatusOK && last.Status == "completed" {
+		var current model.DownloadJob
+		code := doJSONRequest(t, http.MethodGet, baseURL+"/api/download/jobs/"+jobID, nil, &current)
+		if code == http.StatusOK {
+			last = current
+		}
+		if code == http.StatusOK && current.Status == "completed" {
 			return last
 		}
 		time.Sleep(40 * time.Millisecond)
@@ -223,54 +246,60 @@ func waitDownloadJobCompleted(t *testing.T, baseURL, jobID string) model.Downloa
 	return last
 }
 
-func TestDownloadNameBatchAutoArchiveAndUndo(t *testing.T) {
-	ts, st, root, _, _ := newDownloadTestServer(t)
-
+func (env downloadTestEnv) createImport(t *testing.T, text string) model.DownloadImport {
+	t.Helper()
 	var imp model.DownloadImport
-	code := doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/imports", map[string]any{
-		"source": "mock", "text": "晴天", "split_mode": "auto",
+	code := doJSONRequest(t, http.MethodPost, env.ts.URL+"/api/download/imports", map[string]any{
+		"provider_id": env.instance.ID, "source": "mock", "text": text,
 	}, &imp)
 	if code != http.StatusOK {
-		t.Fatalf("create import status=%d body=%+v", code, imp)
+		t.Fatalf("create import status=%d", code)
 	}
-	imp = waitDownloadImportReady(t, ts.URL, imp.ID)
+	return waitDownloadImportReady(t, env.ts.URL, imp.ID)
+}
+
+func (env downloadTestEnv) createJob(t *testing.T, imp model.DownloadImport, overrides map[string]any) model.DownloadJob {
+	t.Helper()
+	body := map[string]any{
+		"import_id": imp.ID, "root_id": env.root.ID, "template": "{artist}/{album}/{title}",
+		"quality": "320", "conflict_policy": "rename", "fetch_cover": false, "fetch_lyrics": false, "auto_archive": true,
+	}
+	for k, v := range overrides {
+		body[k] = v
+	}
+	var job model.DownloadJob
+	code := doJSONRequest(t, http.MethodPost, env.ts.URL+"/api/download/jobs", body, &job)
+	if code != http.StatusOK {
+		t.Fatalf("create job status=%d body=%+v", code, job)
+	}
+	return waitDownloadJobCompleted(t, env.ts.URL, job.ID)
+}
+
+func TestDownloadNameBatchAutoArchiveAndUndo(t *testing.T) {
+	env := newDownloadTestServer(t)
+	imp := env.createImport(t, "晴天")
 	if imp.Status != "ready" || imp.ResolvedCount != 1 || len(imp.Items) != 1 {
 		t.Fatalf("unexpected import after resolve: %+v", imp)
 	}
 	item := imp.Items[0]
-	if item.Status != "resolved" || item.SelectedCandidate == nil {
-		t.Fatalf("expected resolved candidate, got %+v", item)
+	if item.Status != "resolved" || item.SelectedCandidate == nil || item.SelectedCandidate.RemoteID != "t1" {
+		t.Fatalf("expected resolved candidate t1, got %+v", item)
 	}
-	if item.SelectedCandidate.RemoteID != "t1" {
-		t.Fatalf("expected top candidate t1, got %+v", item.SelectedCandidate)
-	}
-
-	var job model.DownloadJob
-	code = doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/jobs", map[string]any{
-		"import_id":       imp.ID,
-		"item_ids":        []string{item.ID},
-		"root_id":         root.ID,
-		"template":        "{artist}/{album}/{title}",
-		"quality":         "320",
-		"conflict_policy": "rename",
-		"fetch_cover":     true,
-		"fetch_lyrics":    true,
-		"auto_archive":    true,
-	}, &job)
-	if code != http.StatusOK {
-		t.Fatalf("create job status=%d", code)
-	}
-	job = waitDownloadJobCompleted(t, ts.URL, job.ID)
-	if job.DoneCount != 1 || job.FailedCount != 0 || len(job.Items) != 1 {
+	job := env.createJob(t, imp, map[string]any{"fetch_cover": true, "fetch_lyrics": true})
+	if job.Status != "completed" || job.DoneCount != 1 || job.FailedCount != 0 || len(job.Items) != 1 {
 		t.Fatalf("unexpected completed job: %+v", job)
 	}
 	di := job.Items[0]
-	if di.Status != "done" || di.LocalTrackID == "" || di.CommitBatchID == "" {
+	if di.Status != "done" || di.LocalTrackID == "" || di.CommitBatchID == "" || di.DownloadPath != "" {
 		t.Fatalf("unexpected download item: %+v", di)
 	}
-	expectedPath := filepath.Join(root.Path, "周杰伦", "叶惠美", "晴天.wav")
+	downloadFilePath := filepath.Join(env.downloadDir, "周杰伦 - 晴天.wav")
+	expectedPath := filepath.Join(env.root.Path, "周杰伦", "叶惠美", "晴天.wav")
 	if di.TargetPath != expectedPath {
 		t.Fatalf("expected target %q, got %q", expectedPath, di.TargetPath)
+	}
+	if _, err := os.Stat(downloadFilePath); !os.IsNotExist(err) {
+		t.Fatalf("download workspace file should be moved to library after auto archive")
 	}
 	if _, err := os.Stat(expectedPath); err != nil {
 		t.Fatalf("archived file missing: %v", err)
@@ -280,7 +309,7 @@ func TestDownloadNameBatchAutoArchiveAndUndo(t *testing.T) {
 		t.Fatalf("read archived metadata: %v", err)
 	}
 	if meta.Tags.Title != "晴天" || meta.Tags.Artist != "周杰伦" || meta.Tags.Album != "叶惠美" {
-		t.Fatalf("unexpected tags after commit: %+v", meta.Tags)
+		t.Fatalf("unexpected tags after archive: %+v", meta.Tags)
 	}
 	if !strings.Contains(meta.Tags.Lyrics, "测试下载歌词") {
 		t.Fatalf("expected embedded lyrics, got %q", meta.Tags.Lyrics)
@@ -289,38 +318,31 @@ func TestDownloadNameBatchAutoArchiveAndUndo(t *testing.T) {
 		t.Fatalf("expected embedded cover after download")
 	}
 
-	tr, err := st.GetTrack(di.LocalTrackID)
-	if err != nil || tr == nil {
-		t.Fatalf("get local track: %v", err)
-	}
-	if tr.Status != "committed" || tr.FilePath != expectedPath {
-		t.Fatalf("unexpected local track after commit: %+v", tr)
-	}
-
 	var undoRes map[string]any
-	code = doJSONRequest(t, http.MethodPost, ts.URL+"/api/commits/"+di.CommitBatchID+"/undo", nil, &undoRes)
+	code := doJSONRequest(t, http.MethodPost, env.ts.URL+"/api/commits/"+di.CommitBatchID+"/undo", nil, &undoRes)
 	if code != http.StatusOK {
 		t.Fatalf("undo status=%d body=%v", code, undoRes)
 	}
 	if _, err := os.Stat(expectedPath); !os.IsNotExist(err) {
-		t.Fatalf("archived file should be moved back to inbox after undo, stat err=%v", err)
+		t.Fatalf("archived file should be moved back to download workspace after undo")
 	}
-	trAfter, _ := st.GetTrack(di.LocalTrackID)
-	if trAfter == nil || !strings.Contains(filepath.ToSlash(trAfter.FilePath), "/"+download.InboxDirName+"/") {
-		t.Fatalf("expected undo to return file to inbox, track=%+v", trAfter)
+	if _, err := os.Stat(downloadFilePath); err != nil {
+		t.Fatalf("undo should restore file into download workspace: %v", err)
+	}
+	if tr, _ := env.st.GetTrack(di.LocalTrackID); tr != nil {
+		t.Fatalf("undo should remove external download from library index, got %+v", tr)
+	}
+	var after model.DownloadJob
+	doJSONRequest(t, http.MethodGet, env.ts.URL+"/api/download/jobs/"+job.ID, nil, &after)
+	diAfter := after.Items[0]
+	if diAfter.Status != "needs_review" || diAfter.DownloadPath != downloadFilePath || diAfter.LocalTrackID != "" || diAfter.CommitBatchID != "" {
+		t.Fatalf("download item should be pending again after undo: %+v", diAfter)
 	}
 }
 
 func TestDownloadImportAmbiguousAndRetry(t *testing.T) {
-	ts, _, _, _, _ := newDownloadTestServer(t)
-	var imp model.DownloadImport
-	code := doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/imports", map[string]any{
-		"source": "mock", "text": "双生,找不到",
-	}, &imp)
-	if code != http.StatusOK {
-		t.Fatalf("create import status=%d", code)
-	}
-	imp = waitDownloadImportReady(t, ts.URL, imp.ID)
+	env := newDownloadTestServer(t)
+	imp := env.createImport(t, "双生,找不到")
 	if imp.AmbiguousCount != 1 || imp.NotFoundCount != 1 || imp.ResolvedCount != 0 {
 		t.Fatalf("expected one ambiguous + one not found, got %+v", imp)
 	}
@@ -331,9 +353,8 @@ func TestDownloadImportAmbiguousAndRetry(t *testing.T) {
 		t.Fatalf("ambiguous item must not auto-select a candidate")
 	}
 
-	// 未确认的条目不能进入下载队列
 	var errResp map[string]any
-	code = doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/jobs", map[string]any{
+	code := doJSONRequest(t, http.MethodPost, env.ts.URL+"/api/download/jobs", map[string]any{
 		"import_id": imp.ID, "item_ids": []string{imp.Items[0].ID},
 	}, &errResp)
 	if code != http.StatusBadRequest {
@@ -342,7 +363,7 @@ func TestDownloadImportAmbiguousAndRetry(t *testing.T) {
 
 	var selected model.DownloadImport
 	code = doJSONRequest(t, http.MethodPost,
-		fmt.Sprintf("%s/api/download/imports/%s/items/%s/select", ts.URL, imp.ID, imp.Items[0].ID),
+		fmt.Sprintf("%s/api/download/imports/%s/items/%s/select", env.ts.URL, imp.ID, imp.Items[0].ID),
 		map[string]any{"candidate_index": 1}, &selected)
 	if code != http.StatusOK || selected.ResolvedCount != 1 || selected.Items[0].SelectedCandidate == nil {
 		t.Fatalf("select candidate failed: code=%d import=%+v", code, selected)
@@ -352,12 +373,12 @@ func TestDownloadImportAmbiguousAndRetry(t *testing.T) {
 	}
 
 	code = doJSONRequest(t, http.MethodPost,
-		fmt.Sprintf("%s/api/download/imports/%s/items/%s/retry", ts.URL, imp.ID, imp.Items[1].ID),
+		fmt.Sprintf("%s/api/download/imports/%s/items/%s/retry", env.ts.URL, imp.ID, imp.Items[1].ID),
 		map[string]any{"keyword": "晴天"}, &selected)
 	if code != http.StatusOK {
 		t.Fatalf("retry item status=%d", code)
 	}
-	imp = waitDownloadImportReady(t, ts.URL, imp.ID)
+	imp = waitDownloadImportReady(t, env.ts.URL, imp.ID)
 	if imp.ResolvedCount != 2 || imp.AmbiguousCount != 0 || imp.NotFoundCount != 0 {
 		t.Fatalf("expected both items resolved after retry, got %+v", imp)
 	}
@@ -366,50 +387,51 @@ func TestDownloadImportAmbiguousAndRetry(t *testing.T) {
 	}
 }
 
-func TestDownloadAutoArchiveOffLeavesStagedInInbox(t *testing.T) {
-	ts, st, root, _, _ := newDownloadTestServer(t)
-	var imp model.DownloadImport
-	code := doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/imports", map[string]any{
-		"source": "mock", "text": "晴天",
-	}, &imp)
-	if code != http.StatusOK {
-		t.Fatalf("create import status=%d", code)
-	}
-	imp = waitDownloadImportReady(t, ts.URL, imp.ID)
-	var job model.DownloadJob
-	code = doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/jobs", map[string]any{
-		"import_id": imp.ID, "root_id": root.ID, "template": "{artist}/{album}/{title}",
-		"quality": "320", "conflict_policy": "rename", "fetch_cover": false, "fetch_lyrics": false, "auto_archive": false,
-	}, &job)
-	if code != http.StatusOK {
-		t.Fatalf("create job status=%d", code)
-	}
-	job = waitDownloadJobCompleted(t, ts.URL, job.ID)
+func TestDownloadAutoArchiveOffThenManualArchive(t *testing.T) {
+	env := newDownloadTestServer(t)
+	imp := env.createImport(t, "晴天")
+	job := env.createJob(t, imp, map[string]any{"auto_archive": false, "fetch_cover": true, "fetch_lyrics": true})
 	if job.ReviewCount != 1 || job.DoneCount != 0 {
-		t.Fatalf("expected one staged review item, got %+v", job)
+		t.Fatalf("expected one pending download item, got %+v", job)
 	}
 	di := job.Items[0]
-	if di.Status != "needs_review" || di.LocalTrackID == "" {
-		t.Fatalf("unexpected item state: %+v", di)
+	downloadFilePath := filepath.Join(env.downloadDir, "周杰伦 - 晴天.wav")
+	if di.Status != "needs_review" || di.DownloadPath != downloadFilePath || di.TargetPath != downloadFilePath || di.LocalTrackID != "" {
+		t.Fatalf("unexpected pending download item: %+v", di)
 	}
-	if _, err := os.Stat(di.TargetPath); err != nil {
-		t.Fatalf("staged inbox file missing: %v", err)
+	if _, err := os.Stat(downloadFilePath); err != nil {
+		t.Fatalf("pending file should remain in download workspace: %v", err)
 	}
-	if !strings.Contains(filepath.ToSlash(di.TargetPath), "/"+download.InboxDirName+"/") {
-		t.Fatalf("file should remain in inbox, got %s", di.TargetPath)
+	meta, err := tagger.ReadMetadata(downloadFilePath)
+	if err != nil || meta.Tags.Title != "晴天" || meta.Tags.Artist != "周杰伦" || !meta.HasCover || !strings.Contains(meta.Tags.Lyrics, "测试下载歌词") {
+		t.Fatalf("download workspace file should already be tagged: %+v err=%v", meta, err)
 	}
-	if _, err := os.Stat(filepath.Join(root.Path, "周杰伦", "叶惠美", "晴天.wav")); !os.IsNotExist(err) {
-		t.Fatalf("auto archive off must not write final target")
+	if _, err := os.Stat(filepath.Join(env.root.Path, "周杰伦", "叶惠美", "晴天.wav")); !os.IsNotExist(err) {
+		t.Fatalf("auto archive off must not write into library root")
 	}
-	staged, err := st.GetStagedChange(di.LocalTrackID)
-	if err != nil || staged == nil || staged.Proposed.Title != "晴天" || staged.TargetRelPath != "周杰伦/叶惠美/晴天.wav" {
-		t.Fatalf("expected staged target path, got %+v err=%v", staged, err)
+
+	var archived model.DownloadJob
+	code := doJSONRequest(t, http.MethodPost,
+		fmt.Sprintf("%s/api/download/jobs/%s/items/%s/archive", env.ts.URL, job.ID, di.ID),
+		map[string]any{}, &archived)
+	if code != http.StatusOK || archived.DoneCount != 1 || archived.ReviewCount != 0 {
+		t.Fatalf("manual archive failed: code=%d job=%+v", code, archived)
+	}
+	finalPath := filepath.Join(env.root.Path, "周杰伦", "叶惠美", "晴天.wav")
+	if _, err := os.Stat(finalPath); err != nil {
+		t.Fatalf("manually archived file missing: %v", err)
+	}
+	if _, err := os.Stat(downloadFilePath); !os.IsNotExist(err) {
+		t.Fatalf("download workspace file should be moved after manual archive")
+	}
+	if archived.Items[0].Status != "done" || archived.Items[0].TargetPath != finalPath || archived.Items[0].CommitBatchID == "" {
+		t.Fatalf("unexpected archived item: %+v", archived.Items[0])
 	}
 }
 
 func TestDownloadConflictPoliciesNeverOverwrite(t *testing.T) {
-	ts, _, root, _, _ := newDownloadTestServer(t)
-	existingDir := filepath.Join(root.Path, "周杰伦", "叶惠美")
+	env := newDownloadTestServer(t)
+	existingDir := filepath.Join(env.root.Path, "周杰伦", "叶惠美")
 	if err := os.MkdirAll(existingDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -418,30 +440,9 @@ func TestDownloadConflictPoliciesNeverOverwrite(t *testing.T) {
 	if err := os.WriteFile(existingPath, sentinel, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	imp := env.createImport(t, "晴天")
 
-	var imp model.DownloadImport
-	code := doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/imports", map[string]any{
-		"source": "mock", "text": "晴天",
-	}, &imp)
-	if code != http.StatusOK {
-		t.Fatalf("create import status=%d", code)
-	}
-	imp = waitDownloadImportReady(t, ts.URL, imp.ID)
-
-	startJob := func(policy string) model.DownloadJob {
-		t.Helper()
-		var job model.DownloadJob
-		code := doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/jobs", map[string]any{
-			"import_id": imp.ID, "root_id": root.ID, "template": "{artist}/{album}/{title}",
-			"quality": "320", "conflict_policy": policy, "fetch_cover": false, "fetch_lyrics": false, "auto_archive": true,
-		}, &job)
-		if code != http.StatusOK {
-			t.Fatalf("create job policy=%s status=%d", policy, code)
-		}
-		return waitDownloadJobCompleted(t, ts.URL, job.ID)
-	}
-
-	skipJob := startJob("skip")
+	skipJob := env.createJob(t, imp, map[string]any{"conflict_policy": "skip"})
 	if skipJob.SkippedCount != 1 || skipJob.DoneCount != 0 || skipJob.Items[0].Status != "skipped" ||
 		skipJob.Items[0].ErrorCode != "TARGET_CONFLICT" {
 		t.Fatalf("expected conflict skip, got %+v", skipJob)
@@ -450,12 +451,15 @@ func TestDownloadConflictPoliciesNeverOverwrite(t *testing.T) {
 	if err != nil || !bytes.Equal(after, sentinel) {
 		t.Fatalf("skip policy must not overwrite existing file: err=%v", err)
 	}
-	skipInboxPath := skipJob.Items[0].TargetPath
-	if !strings.Contains(filepath.ToSlash(skipInboxPath), "/"+download.InboxDirName+"/") || filepath.Clean(skipInboxPath) == filepath.Clean(existingPath) {
-		t.Fatalf("skipped item should remain in inbox, got %q", skipInboxPath)
+	skipDownloadPath := skipJob.Items[0].DownloadPath
+	if skipDownloadPath == "" || !strings.HasPrefix(filepath.Clean(skipDownloadPath), filepath.Clean(env.downloadDir)) {
+		t.Fatalf("skipped item should remain in download workspace, got %q", skipDownloadPath)
+	}
+	if _, err := os.Stat(skipDownloadPath); err != nil {
+		t.Fatalf("skipped item's file should remain in download workspace")
 	}
 
-	renameJob := startJob("rename")
+	renameJob := env.createJob(t, imp, map[string]any{"conflict_policy": "rename"})
 	if renameJob.DoneCount != 1 || renameJob.Items[0].Status != "done" {
 		t.Fatalf("expected rename conflict to finish, got %+v", renameJob)
 	}
@@ -473,42 +477,52 @@ func TestDownloadConflictPoliciesNeverOverwrite(t *testing.T) {
 }
 
 func TestDownloadRetryFailedItems(t *testing.T) {
-	ts, _, root, provider, _ := newDownloadTestServer(t)
-	var imp model.DownloadImport
-	code := doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/imports", map[string]any{
-		"source": "mock", "text": "晴天",
-	}, &imp)
-	if code != http.StatusOK {
-		t.Fatalf("create import status=%d", code)
-	}
-	imp = waitDownloadImportReady(t, ts.URL, imp.ID)
-	provider.failResolve.Store(true)
-	var job model.DownloadJob
-	code = doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/jobs", map[string]any{
-		"import_id": imp.ID, "root_id": root.ID, "template": "{artist}/{album}/{title}",
-		"quality": "320", "conflict_policy": "rename", "fetch_cover": false, "fetch_lyrics": false, "auto_archive": true,
-	}, &job)
-	if code != http.StatusOK {
-		t.Fatalf("create job status=%d", code)
-	}
-	job = waitDownloadJobCompleted(t, ts.URL, job.ID)
+	env := newDownloadTestServer(t)
+	imp := env.createImport(t, "晴天")
+	env.gateway.failResolve.Store(true)
+	job := env.createJob(t, imp, nil)
 	if job.FailedCount != 1 || job.Items[0].Status != "failed" || job.Items[0].ErrorCode != "TEST_FAIL" {
 		t.Fatalf("expected one failed item, got %+v", job)
 	}
-	if _, err := os.Stat(filepath.Join(root.Path, "周杰伦", "叶惠美", "晴天.wav")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(env.root.Path, "周杰伦", "叶惠美", "晴天.wav")); !os.IsNotExist(err) {
 		t.Fatalf("failed item must not create a final archive file")
 	}
+	if entries, _ := os.ReadDir(filepath.Join(env.downloadDir, download.DownloadIncomingDirName)); len(entries) != 0 {
+		t.Fatalf("failed item must not leave temporary download files: %v", entries)
+	}
 
-	provider.failResolve.Store(false)
-	code = doJSONRequest(t, http.MethodPost, ts.URL+"/api/download/jobs/"+job.ID+"/retry-failed", nil, &job)
+	env.gateway.failResolve.Store(false)
+	var retried model.DownloadJob
+	code := doJSONRequest(t, http.MethodPost, env.ts.URL+"/api/download/jobs/"+job.ID+"/retry-failed", nil, &retried)
 	if code != http.StatusOK {
 		t.Fatalf("retry failed items status=%d", code)
 	}
-	job = waitDownloadJobCompleted(t, ts.URL, job.ID)
+	job = waitDownloadJobCompleted(t, env.ts.URL, job.ID)
 	if job.FailedCount != 0 || job.DoneCount != 1 || job.Items[0].Status != "done" {
 		t.Fatalf("expected retried item to finish, got %+v", job)
 	}
-	if _, err := os.Stat(filepath.Join(root.Path, "周杰伦", "叶惠美", "晴天.wav")); err != nil {
+	if _, err := os.Stat(filepath.Join(env.root.Path, "周杰伦", "叶惠美", "晴天.wav")); err != nil {
 		t.Fatalf("retried item should be archived: %v", err)
+	}
+}
+
+func TestDownloadWorkspaceMustNotOverlapLibraryRoot(t *testing.T) {
+	env := newDownloadTestServer(t)
+	settings, _ := env.st.GetSettings()
+	settings.DownloadDir = filepath.Join(env.root.Path, "downloads")
+	if err := env.st.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	imp := env.createImport(t, "晴天")
+	var errResp map[string]any
+	code := doJSONRequest(t, http.MethodPost, env.ts.URL+"/api/download/jobs", map[string]any{
+		"import_id": imp.ID, "root_id": env.root.ID, "template": "{artist}/{album}/{title}",
+		"quality": "320", "conflict_policy": "rename", "auto_archive": true,
+	}, &errResp)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected download workspace inside a library root to be rejected, got %d body=%v", code, errResp)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(env.root.Path, "downloads")); len(entries) != 0 {
+		t.Fatalf("overlapping download workspace must not be used")
 	}
 }

@@ -928,6 +928,20 @@ export function SettingsModal({
             />
           </label>
 
+          <label className="block space-y-1">
+            <span className="text-zinc-400">下载工作目录（独立于曲库根目录）</span>
+            <input
+              type="text"
+              value={cfg.download_dir || ''}
+              onChange={(e) => setCfg({ ...cfg, download_dir: e.target.value })}
+              placeholder="留空使用 <数据目录>/downloads"
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 font-mono"
+            />
+            <span className="block text-[10px] text-zinc-500 leading-relaxed">
+              下载中、标签写入和待归档文件只写入此目录。它不能与任何曲库根目录重叠；Docker 可将新卷挂载到 <code className="text-zinc-300">/downloads</code> 并填写该路径。
+            </span>
+          </label>
+
           <div className="pt-2 border-t border-zinc-800 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="font-medium text-zinc-200">AI 研判助手（OpenAI 兼容接口）</div>

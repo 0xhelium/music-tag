@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -69,7 +70,13 @@ func (s *Server) publishDownloadJob(job *model.DownloadJob) {
 }
 
 func (s *Server) handleDownloadProviders(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"providers": []download.ProviderDescriptor{s.downloads.Descriptor()}})
+	descs, err := s.enabledProviderDescriptors()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dir, _ := download.ResolveDownloadDir(s.store)
+	writeJSON(w, http.StatusOK, map[string]any{"providers": descs, "download_dir": dir})
 }
 
 func (s *Server) handleCreateDownloadImport(w http.ResponseWriter, r *http.Request) {
@@ -83,8 +90,37 @@ func (s *Server) handleCreateDownloadImport(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
 		return
 	}
-	desc := s.downloads.Descriptor()
-	if strings.TrimSpace(body.ProviderID) != "" && strings.TrimSpace(body.ProviderID) != desc.ID {
+	providerID := strings.TrimSpace(body.ProviderID)
+	if providerID == "" {
+		instances, instErr := s.store.ListProviderInstances()
+		if instErr != nil {
+			writeError(w, http.StatusInternalServerError, instErr.Error())
+			return
+		}
+		enabled := make([]string, 0, len(instances))
+		for _, inst := range instances {
+			if inst.Enabled {
+				enabled = append(enabled, inst.ID)
+			}
+		}
+		if len(enabled) == 1 {
+			providerID = enabled[0]
+		} else if len(enabled) > 1 {
+			writeError(w, http.StatusBadRequest, "请指定要使用的下载源")
+			return
+		}
+	}
+	inst, err := s.store.GetProviderInstance(providerID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if inst == nil || !inst.Enabled {
+		writeError(w, http.StatusBadRequest, "指定的下载源不可用")
+		return
+	}
+	desc, err := s.providerGateway.Descriptor(inst.ID)
+	if err != nil || desc.ID != inst.ID {
 		writeError(w, http.StatusBadRequest, "指定的下载源不可用")
 		return
 	}
@@ -125,7 +161,7 @@ func (s *Server) handleCreateDownloadImport(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	imp, err := s.store.CreateDownloadImport(desc.ID, sourceKey, "names", body.Text, mode, names)
+	imp, err := s.store.CreateDownloadImport(inst.ID, sourceKey, "names", body.Text, mode, names)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -294,12 +330,22 @@ func (s *Server) handleCreateDownloadJob(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusConflict, "歌名列表仍在解析中，请稍后再开始下载")
 		return
 	}
-	desc := s.downloads.Descriptor()
-	if body.ProviderID != "" && strings.TrimSpace(body.ProviderID) != desc.ID {
+	providerID := imp.ProviderID
+	if body.ProviderID != "" && strings.TrimSpace(body.ProviderID) != providerID {
 		writeError(w, http.StatusBadRequest, "下载源不可用")
 		return
 	}
-	if imp.ProviderID != desc.ID {
+	inst, instErr := s.store.GetProviderInstance(providerID)
+	if instErr != nil {
+		writeError(w, http.StatusInternalServerError, instErr.Error())
+		return
+	}
+	if inst == nil || !inst.Enabled {
+		writeError(w, http.StatusBadRequest, "该解析批次使用的下载源实例已停用或被删除")
+		return
+	}
+	desc, descErr := s.providerGateway.Descriptor(providerID)
+	if descErr != nil || desc.ID != providerID {
 		writeError(w, http.StatusBadRequest, "该解析批次使用的下载源已不可用")
 		return
 	}
@@ -349,6 +395,10 @@ func (s *Server) handleCreateDownloadJob(w http.ResponseWriter, r *http.Request)
 	}
 	if info, statErr := os.Stat(targetRoot.Path); statErr != nil || !info.IsDir() {
 		writeError(w, http.StatusBadRequest, "目标曲库根目录不存在或无法访问")
+		return
+	}
+	if _, dirErr := download.ResolveDownloadDir(s.store); dirErr != nil {
+		writeError(w, http.StatusBadRequest, dirErr.Error())
 		return
 	}
 
@@ -600,4 +650,21 @@ func (s *Server) handleRetryFailedDownloadItems(w http.ResponseWriter, r *http.R
 	updated, _ := s.store.RefreshDownloadJobCounts(job.ID)
 	s.publishDownloadJob(&updated)
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleArchiveDownloadItem(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConflictPolicy string `json:"conflict_policy"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	job, err := s.downloads.ArchiveItem(r.Context(), r.PathValue("id"), r.PathValue("itemId"), strings.TrimSpace(body.ConflictPolicy))
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, download.ErrArchiveConflict) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }

@@ -51,6 +51,7 @@ services:
       - TAGFLOW_ADDR=:8787
       - TAGFLOW_DATA_DIR=/data
       - TAGFLOW_MUSIC_DIRS=/music
+      - TAGFLOW_DOWNLOAD_DIR=/downloads
       - TAGFLOW_LOG_LEVEL=info
       # 可选：首次启动自动创建管理员账号
       # - TAGFLOW_AUTH_USER=admin
@@ -60,6 +61,7 @@ services:
       # - HTTPS_PROXY=http://192.168.1.2:7890
     volumes:
       - ./data:/data
+      - ./downloads:/downloads
       - /volume1/music:/music
 ```
 
@@ -72,6 +74,7 @@ docker compose pull && docker compose up -d
 ### 关于 `PUID` / `PGID`
 - 容器入口脚本 `docker-entrypoint.sh` 会通过 `su-exec` 切换到你指定的 `PUID:PGID` 运行 `tagflow`。
 - 请确保该 UID/GID 对宿主机 `/music` 目录具备**读写权限**，否则提交落盘时会报 `IO_PERMISSION` 提示。
+- `./downloads` 是独立下载工作目录，下载中的文件、待归档文件和 Provider 包都不会放进 `/music`。该目录不能与任何曲库根目录重叠；宿主机也需为其创建并授予对应 UID/GID 读写权限。
 - 在 NAS 上查看当前用户 UID/GID：SSH 执行 `id`。
 
 ---

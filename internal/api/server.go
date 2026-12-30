@@ -32,16 +32,18 @@ import (
 )
 
 type Server struct {
-	store       *store.Store
-	engine      *scraper.Engine
-	jobs        *jobs.Manager
-	downloads   *download.Manager
-	mux         *http.ServeMux
-	authEnabled bool
-	logFile     string
-	loginLimit  *loginLimiter
-	commitMu    sync.Mutex
-	commitState model.CommitState
+	store           *store.Store
+	engine          *scraper.Engine
+	jobs            *jobs.Manager
+	providerHost    *download.Host
+	providerGateway download.Gateway
+	downloads       *download.Manager
+	mux             *http.ServeMux
+	authEnabled     bool
+	logFile         string
+	loginLimit      *loginLimiter
+	commitMu        sync.Mutex
+	commitState     model.CommitState
 }
 
 var errCommitBusy = errors.New("commit or undo is already running")
@@ -93,23 +95,24 @@ func (s *Server) finishCommit() {
 }
 
 func NewServer(st *store.Store, eng *scraper.Engine, jm *jobs.Manager) *Server {
-	settings, _ := st.GetSettings()
-	provider := download.NewGDStudioProvider(scraper.NewHTTPClient(settings.HTTPProxy, 20*time.Second))
-	return newServerWithDownloads(st, eng, jm, provider)
+	host := download.NewProviderHost(st)
+	return newServerWithGateway(st, eng, jm, host, host)
 }
 
-func newServerWithDownloads(st *store.Store, eng *scraper.Engine, jm *jobs.Manager, provider download.Provider, opts ...download.ManagerOption) *Server {
+func newServerWithGateway(st *store.Store, eng *scraper.Engine, jm *jobs.Manager, gateway download.Gateway, host *download.Host) *Server {
 	s := &Server{
-		store:       st,
-		engine:      eng,
-		jobs:        jm,
-		mux:         http.NewServeMux(),
-		authEnabled: true,
-		loginLimit:  newLoginLimiter(),
+		store:           st,
+		engine:          eng,
+		jobs:            jm,
+		providerHost:    host,
+		providerGateway: gateway,
+		mux:             http.NewServeMux(),
+		authEnabled:     true,
+		loginLimit:      newLoginLimiter(),
 	}
-	s.downloads = download.NewManager(st, provider, jm, func(ctx context.Context, trackID string) (string, error) {
-		return s.autoArchiveTrack(ctx, trackID)
-	}, opts...)
+	s.downloads = download.NewManager(st, gateway, jm, func(ctx context.Context, req download.ArchiveRequest) (download.ArchiveResult, error) {
+		return s.archiveDownloadFile(ctx, req)
+	})
 	s.downloads.Start()
 	s.routes()
 	return s
@@ -119,6 +122,9 @@ func newServerWithDownloads(st *store.Store, eng *scraper.Engine, jm *jobs.Manag
 func (s *Server) Close() {
 	if s.downloads != nil {
 		s.downloads.Close()
+	}
+	if s.providerHost != nil {
+		s.providerHost.Close()
 	}
 }
 
@@ -167,6 +173,14 @@ func (s *Server) routes() {
 
 	// Music download (name-list batch import -> queue -> inbox -> auto archive)
 	s.mux.HandleFunc("GET /api/download/providers", s.handleDownloadProviders)
+	s.mux.HandleFunc("GET /api/download/provider-types", s.handleListProviderTypes)
+	s.mux.HandleFunc("POST /api/download/provider-types/upload", s.handleUploadProviderPackage)
+	s.mux.HandleFunc("DELETE /api/download/provider-types/{pluginId}", s.handleUninstallProviderPackage)
+	s.mux.HandleFunc("GET /api/download/provider-instances", s.handleListProviderInstances)
+	s.mux.HandleFunc("POST /api/download/provider-instances", s.handleCreateProviderInstance)
+	s.mux.HandleFunc("PUT /api/download/provider-instances/{id}", s.handleUpdateProviderInstance)
+	s.mux.HandleFunc("DELETE /api/download/provider-instances/{id}", s.handleDeleteProviderInstance)
+	s.mux.HandleFunc("POST /api/download/provider-instances/{id}/test", s.handleTestProviderInstance)
 	s.mux.HandleFunc("POST /api/download/imports", s.handleCreateDownloadImport)
 	s.mux.HandleFunc("GET /api/download/imports", s.handleListDownloadImports)
 	s.mux.HandleFunc("GET /api/download/imports/{id}", s.handleGetDownloadImport)
@@ -179,6 +193,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/resume", s.handleResumeDownloadJob)
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/cancel", s.handleCancelDownloadJob)
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/retry-failed", s.handleRetryFailedDownloadItems)
+	s.mux.HandleFunc("POST /api/download/jobs/{id}/items/{itemId}/archive", s.handleArchiveDownloadItem)
 
 	// Jobs & Batch Review
 	s.mux.HandleFunc("POST /api/jobs/scrape", s.handleStartScrape)
@@ -1518,46 +1533,6 @@ func (s *Server) commitStagedChanges(toCommit []model.StagedChange, summary stri
 	return batch, succeeded, failures, nil
 }
 
-// autoArchiveTrack competes for the same global commit lock as manual commits.
-func (s *Server) autoArchiveTrack(ctx context.Context, trackID string) (string, error) {
-	for {
-		sc, err := s.store.GetStagedChange(trackID)
-		if err != nil {
-			return "", err
-		}
-		if sc == nil {
-			// A user may have manually committed this downloaded track while the
-			// worker was waiting for the global commit lock. Treat that as success.
-			if tr, trErr := s.store.GetTrack(trackID); trErr == nil && tr != nil && tr.Status == "committed" && !tr.IsInbox {
-				batchID, _ := s.store.LatestCommitBatchForTrack(trackID)
-				return batchID, nil
-			}
-			return "", fmt.Errorf("下载曲目尚未进入暂存区")
-		}
-		batch, succeeded, failures, err := s.commitStagedChanges([]model.StagedChange{*sc}, "自动归档下载曲目")
-		if errors.Is(err, errCommitBusy) {
-			t := time.NewTimer(350 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return "", ctx.Err()
-			case <-t.C:
-			}
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		if succeeded == 0 {
-			if len(failures) > 0 && failures[0]["error"] != "" {
-				return "", fmt.Errorf("%s", failures[0]["error"])
-			}
-			return "", fmt.Errorf("自动归档未能写入音频文件")
-		}
-		return batch.ID, nil
-	}
-}
-
 func (s *Server) handleListCommits(w http.ResponseWriter, r *http.Request) {
 	batches, err := s.store.ListCommitBatches(20)
 	if err != nil {
@@ -1603,6 +1578,8 @@ func (s *Server) handleUndoCommit(w http.ResponseWriter, r *http.Request) {
 	var failures []string
 	for idx, u := range entries {
 		s.updateCommitProgress(idx, restored, len(failures), filepath.Base(u.NewPath))
+		insideOrig, _ := s.store.IsPathInsideAnyRoot(u.OrigPath)
+		externalOrig := !insideOrig
 		var origCover []byte
 		if u.HadCover && u.OrigCoverBlob != "" {
 			origCover, _ = tagger.LoadBlob(s.store.BlobsDir(), u.OrigCoverBlob)
@@ -1640,6 +1617,21 @@ func (s *Server) handleUndoCommit(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			undoLog.Error("单曲回滚失败", "file", u.NewPath, "orig_path", u.OrigPath, "error", err)
 			failures = append(failures, filepath.Base(u.NewPath)+": "+err.Error())
+			continue
+		}
+		if externalOrig {
+			// A downloaded file was archived from the external download directory.
+			// Undo moves it back out of the library and removes its library index;
+			// it must not leave a track row pointing outside managed roots.
+			_ = s.store.DeleteStagedChange(u.TrackID)
+			_ = s.store.DeleteTrack(u.TrackID)
+			if jobID, rerr := s.store.RevertArchivedDownloadItem(batchID, u.TrackID, u.OrigPath); rerr == nil && jobID != "" {
+				if job, jerr := s.store.RefreshDownloadJobCounts(jobID); jerr == nil {
+					s.jobs.Publish(model.SSEEvent{Type: "download_job_update", Payload: job})
+				}
+			}
+			restored++
+			s.updateCommitProgress(idx+1, restored, len(failures), filepath.Base(u.OrigPath))
 			continue
 		}
 
@@ -1731,6 +1723,14 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		cfg.ScrapeMaxRetries = 6
 	}
 	cfg.ArtistSeparator = tagger.NormalizeArtistSeparator(cfg.ArtistSeparator)
+	if strings.TrimSpace(cfg.DownloadDir) != "" {
+		normDir, dirErr := download.NormalizeDownloadDir(s.store, cfg.DownloadDir)
+		if dirErr != nil {
+			writeError(w, http.StatusBadRequest, dirErr.Error())
+			return
+		}
+		cfg.DownloadDir = normDir
+	}
 	if err := s.store.SaveSettings(cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

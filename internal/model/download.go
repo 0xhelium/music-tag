@@ -92,6 +92,7 @@ type DownloadItem struct {
 	BytesDownloaded int64     `json:"bytes_downloaded"`
 	BytesTotal      int64     `json:"bytes_total"`
 	LocalTrackID    string    `json:"local_track_id,omitempty"`
+	DownloadPath    string    `json:"download_path,omitempty"`
 	TargetPath      string    `json:"target_path,omitempty"`
 	CommitBatchID   string    `json:"commit_batch_id,omitempty"`
 	ErrorCode       string    `json:"error_code,omitempty"`

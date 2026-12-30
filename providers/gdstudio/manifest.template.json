@@ -1,0 +1,63 @@
+{
+  "manifest_version": 1,
+  "id": "gdstudio",
+  "name": "GD Studio 音乐源",
+  "version": "1.0.0",
+  "protocol": "tagflow-provider-v1",
+  "description": "通过 GD Studio 音乐接口搜索并下载 netease、joox、bilibili 曲目。",
+  "capabilities": ["search", "download", "lyrics", "artwork", "test"],
+  "sources": [
+    { "key": "netease", "name": "网易云音乐" },
+    { "key": "joox", "name": "JOOX" },
+    { "key": "bilibili", "name": "哔哩哔哩" }
+  ],
+  "qualities": [
+    { "id": "128", "label": "标准 128K", "bitrate_kbps": 128 },
+    { "id": "192", "label": "较高 192K", "bitrate_kbps": 192 },
+    { "id": "320", "label": "高品质 320K", "bitrate_kbps": 320 },
+    { "id": "740", "label": "无损 16bit", "bitrate_kbps": 740, "lossless": true },
+    { "id": "999", "label": "无损 24bit", "bitrate_kbps": 999, "lossless": true }
+  ],
+  "default_quality": "320",
+  "rate_rules": [
+    { "window_seconds": 10, "limit": 5 },
+    { "window_seconds": 60, "limit": 10 }
+  ],
+  "config_fields": [
+    {
+      "key": "api_base_url",
+      "label": "音乐接口基础地址",
+      "type": "url",
+      "required": true,
+      "env_allowed": true,
+      "default": "https://music-api.gdstudio.xyz/api.php",
+      "help": "上游接口域名或路径变化时可在此调整。"
+    },
+    {
+      "key": "http_proxy",
+      "label": "HTTP 代理（可选）",
+      "type": "text",
+      "env_allowed": true,
+      "placeholder": "http://127.0.0.1:7890",
+      "help": "留空则使用 Provider 进程环境中的代理设置或直连。"
+    }
+  ],
+  "executables": {
+    "windows/amd64": {
+      "path": "bin/gdstudio-windows-amd64.exe",
+      "sha256": "__SHA256_WINDOWS_AMD64__"
+    },
+    "windows/arm64": {
+      "path": "bin/gdstudio-windows-arm64.exe",
+      "sha256": "__SHA256_WINDOWS_ARM64__"
+    },
+    "linux/amd64": {
+      "path": "bin/gdstudio-linux-amd64",
+      "sha256": "__SHA256_LINUX_AMD64__"
+    },
+    "linux/arm64": {
+      "path": "bin/gdstudio-linux-arm64",
+      "sha256": "__SHA256_LINUX_ARM64__"
+    }
+  }
+}

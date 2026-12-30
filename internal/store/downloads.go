@@ -360,7 +360,7 @@ func scanDownloadItemRow(row interface{ Scan(...any) error }) (model.DownloadIte
 		&it.ID, &it.JobID, &it.ImportItemID, &it.Ordinal, &it.ProviderID, &it.Source, &it.RemoteID,
 		&it.Title, &artistsJSON, &it.Album, &it.PicID, &it.LyricID, &it.Quality, &it.ActualBitrate,
 		&it.Status, &it.Stage, &it.Progress, &it.BytesDownloaded, &it.BytesTotal,
-		&it.LocalTrackID, &it.TargetPath, &it.CommitBatchID, &it.ErrorCode, &it.ErrorMessage, &it.Warning,
+		&it.LocalTrackID, &it.DownloadPath, &it.TargetPath, &it.CommitBatchID, &it.ErrorCode, &it.ErrorMessage, &it.Warning,
 		&it.CreatedAt, &it.UpdatedAt,
 	)
 	if err != nil {
@@ -375,7 +375,7 @@ func scanDownloadItemRow(row interface{ Scan(...any) error }) (model.DownloadIte
 
 const downloadItemColumns = `id, job_id, import_item_id, ordinal, provider_id, source, remote_id, title, artists_json,
 	album, pic_id, lyric_id, quality, actual_bitrate, status, stage, progress, bytes_downloaded, bytes_total,
-	local_track_id, target_path, commit_batch_id, error_code, error_message, warning, created_at, updated_at`
+	local_track_id, download_path, target_path, commit_batch_id, error_code, error_message, warning, created_at, updated_at`
 
 func (s *Store) ListDownloadJobItems(jobID string) ([]model.DownloadItem, error) {
 	rows, err := s.db.Query(`SELECT `+downloadItemColumns+` FROM download_items WHERE job_id = ? ORDER BY ordinal ASC`, jobID)
@@ -401,12 +401,36 @@ func (s *Store) UpdateDownloadItem(it *model.DownloadItem) error {
 UPDATE download_items SET
 	title = ?, artists_json = ?, album = ?, pic_id = ?, lyric_id = ?, quality = ?, actual_bitrate = ?,
 	status = ?, stage = ?, progress = ?, bytes_downloaded = ?, bytes_total = ?,
-	local_track_id = ?, target_path = ?, commit_batch_id = ?, error_code = ?, error_message = ?, warning = ?, updated_at = ?
+	local_track_id = ?, download_path = ?, target_path = ?, commit_batch_id = ?, error_code = ?, error_message = ?, warning = ?, updated_at = ?
 WHERE id = ?`,
 		it.Title, string(artistsJSON), it.Album, it.PicID, it.LyricID, it.Quality, it.ActualBitrate,
 		it.Status, it.Stage, it.Progress, it.BytesDownloaded, it.BytesTotal,
-		it.LocalTrackID, it.TargetPath, it.CommitBatchID, it.ErrorCode, it.ErrorMessage, it.Warning, it.UpdatedAt, it.ID)
+		it.LocalTrackID, it.DownloadPath, it.TargetPath, it.CommitBatchID, it.ErrorCode, it.ErrorMessage, it.Warning, it.UpdatedAt, it.ID)
 	return err
+}
+
+// RevertArchivedDownloadItem moves one download record back to pending after its
+// library archive was undone. It returns the affected job ID, if any.
+func (s *Store) RevertArchivedDownloadItem(batchID, trackID, origPath string) (string, error) {
+	var itemID, jobID string
+	err := s.db.QueryRow(`SELECT id, job_id FROM download_items WHERE commit_batch_id = ? AND local_track_id = ? LIMIT 1`,
+		batchID, trackID).Scan(&itemID, &jobID)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.Exec(`
+UPDATE download_items SET
+	status = 'needs_review', stage = '已撤销归档，文件回到下载目录', progress = 100,
+	local_track_id = '', download_path = ?, target_path = ?, commit_batch_id = '',
+	error_code = '', error_message = '', updated_at = ?
+WHERE id = ?`, origPath, origPath, time.Now().UTC(), itemID)
+	if err != nil {
+		return "", err
+	}
+	return jobID, nil
 }
 
 func (s *Store) SetDownloadJobStatus(jobID, status string) error {

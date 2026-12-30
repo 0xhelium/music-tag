@@ -1,6 +1,7 @@
 .tagflow-data/
 data/
 bin/
+dist/
 *.exe
 frontend/node_modules/
 frontend/.vite/

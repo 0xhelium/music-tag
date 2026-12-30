@@ -10,6 +10,7 @@ type Config struct {
 	ListenAddr   string
 	DataDir      string
 	MusicDirs    []string
+	DownloadDir  string
 	OpenBrowser  bool
 	DisableAuth  bool
 	AuthUser     string
@@ -59,6 +60,7 @@ func Default() Config {
 		ListenAddr:   addr,
 		DataDir:      dataDir,
 		MusicDirs:    dirs,
+		DownloadDir:  os.Getenv("TAGFLOW_DOWNLOAD_DIR"),
 		OpenBrowser:  os.Getenv("TAGFLOW_OPEN_BROWSER") == "1",
 		DisableAuth:  os.Getenv("TAGFLOW_DISABLE_AUTH") == "1",
 		AuthUser:     os.Getenv("TAGFLOW_AUTH_USER"),

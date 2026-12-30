@@ -281,6 +281,7 @@ type AppSettings struct {
 	SubsonicUser        string   `json:"subsonic_user"`
 	SubsonicPassword    string   `json:"subsonic_password"`
 	HTTPProxy           string   `json:"http_proxy"`
+	DownloadDir         string   `json:"download_dir"`
 	AIBaseURL           string   `json:"ai_base_url"`
 	AIAPIKey            string   `json:"ai_api_key"`
 	AIModel             string   `json:"ai_model"`

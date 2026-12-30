@@ -8,12 +8,14 @@ import {
   Clock,
   Download,
   FolderOpen,
+  HardDrive,
   Info,
   ListMusic,
   Loader2,
   Music2,
   Pause,
   Play,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -22,6 +24,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
+import { ProviderManager } from './ProviderManager';
 import type {
   DownloadCandidate,
   DownloadImport,
@@ -59,8 +62,8 @@ const JOB_STATUS_META: Record<string, { label: string; className: string }> = {
 const JOB_ITEM_STATUS_META: Record<string, { label: string; className: string }> = {
   queued: { label: '排队中', className: 'bg-zinc-800 text-zinc-300 border-zinc-700' },
   running: { label: '处理中', className: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30' },
-  done: { label: '已自动归档', className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
-  needs_review: { label: '待人工处理', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
+  done: { label: '已归档', className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
+  needs_review: { label: '待归档', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
   failed: { label: '失败', className: 'bg-rose-500/15 text-rose-300 border-rose-500/30' },
   skipped: { label: '冲突跳过', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
   cancelled: { label: '已取消', className: 'bg-zinc-800 text-zinc-400 border-zinc-700' },
@@ -77,6 +80,7 @@ const DOWNLOAD_ERROR_LABELS: Record<string, string> = {
   TARGET_CONFLICT: '目标位置已有同名文件',
   METADATA_INCOMPLETE: '元数据不足',
   COMMIT_FAILED: '自动归档失败',
+  ARCHIVE_FAILED: '归档失败',
   ROOT_UNAVAILABLE: '目标曲库根目录不可用',
   DOWNLOAD_FAILED: '下载失败',
   IO_ERROR: '磁盘读写错误',
@@ -117,6 +121,9 @@ function candidatesDiffer(a: DownloadCandidate | null | undefined, b: DownloadCa
 
 export function DownloadPage({ onBack }: { onBack: () => void }) {
   const [providers, setProviders] = useState<DownloadProviderDescriptor[]>([]);
+  const [downloadDir, setDownloadDir] = useState('');
+  const [selectedProviderId, setSelectedProviderId] = useState('');
+  const [showProviderManager, setShowProviderManager] = useState(false);
   const [roots, setRoots] = useState<LibraryRoot[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -156,10 +163,14 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
 
   const autoSelectedRef = useRef<Set<string>>(new Set());
 
-  const provider = providers[0] || null;
+  const provider = providers.find((p) => p.id === selectedProviderId) || providers[0] || null;
   const sourceOptions = provider?.sources || [];
   const qualityOptions = provider?.qualities || [];
-  const currentSourceName = sourceOptions.find((s) => s.key === (activeImport?.source || source))?.name || activeImport?.source || source;
+  const importProvider = activeImport ? providers.find((p) => p.id === activeImport.provider_id) || null : null;
+  const currentSourceName =
+    (importProvider?.sources || sourceOptions).find((s) => s.key === (activeImport?.source || source))?.name ||
+    activeImport?.source ||
+    source;
   const previewNames = useMemo(() => splitPreview(text, splitMode), [text, splitMode]);
   const importItems = activeImport?.items || [];
   const readySelected = importItems.filter((it) => Boolean(it.selected_candidate) && selectedItems.has(it.id));
@@ -215,6 +226,33 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
     setJobs(res.jobs || []);
   }, []);
 
+  const refreshProviders = useCallback(async () => {
+    const res = await api.downloadProviders();
+    setProviders(res.providers || []);
+    setDownloadDir(res.download_dir || '');
+  }, []);
+
+  useEffect(() => {
+    if (providers.length === 0) {
+      setSelectedProviderId('');
+      return;
+    }
+    if (!providers.some((p) => p.id === selectedProviderId)) {
+      const p = providers[0];
+      setSelectedProviderId(p.id);
+    }
+  }, [providers, selectedProviderId]);
+
+  useEffect(() => {
+    if (!provider) return;
+    if (!provider.sources.some((s) => s.key === source)) {
+      setSource(provider.sources[0]?.key || '');
+    }
+    if (!provider.qualities.some((q) => q.id === quality)) {
+      setQuality(provider.default_quality || provider.qualities[0]?.id || '');
+    }
+  }, [provider, source, quality]);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -228,11 +266,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
         if (cancelled) return;
         const ps = providerRes.providers || [];
         setProviders(ps);
-        const p = ps[0];
-        if (p) {
-          setSource((prev) => (p.sources.some((s) => s.key === prev) ? prev : p.sources[0]?.key || ''));
-          setQuality((prev) => (p.qualities.some((q) => q.id === prev) ? prev : p.default_quality || p.qualities[0]?.id || ''));
-        }
+        setDownloadDir(providerRes.download_dir || '');
         const rs = rootsRes.roots || [];
         setRoots(rs);
         setRootId((prev) => {
@@ -333,6 +367,15 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
       window.clearInterval(timer);
     };
   }, [activeJob?.id, activeJob?.status, jobNeedsPolling]);
+
+  const handleProviderChange = (id: string) => {
+    const p = providers.find((item) => item.id === id);
+    setSelectedProviderId(id);
+    if (p) {
+      setSource(p.sources[0]?.key || '');
+      setQuality(p.default_quality || p.qualities[0]?.id || '');
+    }
+  };
 
   const handleParse = async () => {
     if (!provider) {
@@ -487,7 +530,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
   const handleJobAction = async (action: 'pause' | 'resume' | 'cancel' | 'retry') => {
     if (!activeJob || jobBusy) return;
     if (action === 'cancel') {
-      const ok = window.confirm('取消后未开始的曲目将不再下载，已下载的文件会保留在收件箱或曲库中。确定取消？');
+      const ok = window.confirm('取消后未开始的曲目将不再下载，已下载的文件会保留在下载目录或曲库中。确定取消？');
       if (!ok) return;
     }
     setJobBusy(action);
@@ -505,6 +548,32 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
       if (action === 'retry') setNotice('已重新排队失败项');
     } catch (err: any) {
       setError(err.message || '更新下载任务失败');
+    } finally {
+      setJobBusy(null);
+    }
+  };
+
+  const handleArchiveJobItem = async (jobId: string, item: DownloadJobItem) => {
+    if (jobBusy) return;
+    setJobBusy(`archive:${item.id}`);
+    setError('');
+    setNotice('');
+    try {
+      const job = await api.archiveDownloadJobItem(
+        jobId,
+        item.id,
+        item.error_code === 'TARGET_CONFLICT' ? 'rename' : undefined
+      );
+      setActiveJob(job);
+      setJobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
+      setNotice(item.error_code === 'TARGET_CONFLICT' ? '已自动编号并归档到曲库' : '已归档到曲库');
+    } catch (err: any) {
+      setError(err.message || '归档到曲库失败');
+      try {
+        setActiveJob(await api.getDownloadJob(jobId));
+      } catch {
+        // keep the old detail if refresh fails
+      }
     } finally {
       setJobBusy(null);
     }
@@ -654,6 +723,10 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
   const renderJobItem = (item: DownloadJobItem) => {
     const meta = JOB_ITEM_STATUS_META[item.status] || JOB_ITEM_STATUS_META.queued;
     const isRunning = item.status === 'running';
+    const canArchive =
+      Boolean(item.download_path) &&
+      ['needs_review', 'failed', 'skipped'].includes(item.status) &&
+      activeJob?.status === 'completed';
     return (
       <div key={item.id} className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-3 space-y-2">
         <div className="flex items-start justify-between gap-3">
@@ -667,10 +740,23 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
               {item.actual_bitrate ? ` · 实际 ${item.actual_bitrate}K` : ''}
             </div>
           </div>
-          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] shrink-0 ${meta.className}`}>
-            {isRunning && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-            {meta.label}
-          </span>
+          <div className="flex flex-col items-end gap-1.5 shrink-0">
+            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] ${meta.className}`}>
+              {isRunning && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+              {meta.label}
+            </span>
+            {canArchive && activeJob && (
+              <button
+                type="button"
+                disabled={jobBusy !== null}
+                onClick={() => handleArchiveJobItem(activeJob.id, item)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 text-[10px] text-emerald-200 cursor-pointer"
+              >
+                {jobBusy === `archive:${item.id}` ? <Loader2 className="w-3 h-3 animate-spin" /> : <FolderOpen className="w-3 h-3" />}
+                {item.error_code === 'TARGET_CONFLICT' ? '自动编号并归档' : '归档到曲库'}
+              </button>
+            )}
+          </div>
         </div>
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[11px] text-zinc-400">
@@ -705,11 +791,13 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
           </div>
         )}
         {item.status === 'skipped' && (
-          <div className="text-[11px] text-amber-300/90">文件已暂存到收件箱；可在曲库中调整后再提交，也可重新指定冲突策略重试。</div>
+          <div className="text-[11px] text-amber-300/90">
+            文件已完整保存在下载目录，没有写入曲库。可点击「自动编号并归档」避免覆盖已有同名文件，或回到曲库调整后重新下载。
+          </div>
         )}
         {item.status === 'needs_review' && (
           <div className="text-[11px] text-zinc-400">
-            文件已暂存到收件箱。可在曲库中人工审核后提交；若开启了自动归档但元数据不足，修正后即可归档。
+            文件已下载并写入标签，仍保留在下载目录。可直接点击「归档到曲库」按模板移入所选曲库根目录；元数据不足的条目需要重新匹配。
           </div>
         )}
       </div>
@@ -733,18 +821,28 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
             </div>
             <div className="leading-tight min-w-0">
               <h1 className="text-sm font-semibold tracking-tight">音乐下载</h1>
-              <p className="text-[11px] text-zinc-400 truncate">歌名列表 · 批量解析 · 收件箱 · 自动归档</p>
+              <p className="text-[11px] text-zinc-400 truncate">歌名列表 · 批量解析 · 下载目录隔离 · 自动归档</p>
             </div>
           </div>
-          <div className="hidden md:flex items-center gap-2 text-[11px] text-zinc-400">
-            <span className="px-2 py-1 rounded-full border border-zinc-800 bg-zinc-950/60">
-              <FolderOpen className="w-3 h-3 inline mr-1" /> 曲库目录 {roots.length}
-            </span>
-            {provider ? (
+          <div className="flex items-center gap-2 text-[11px] text-zinc-400 shrink-0">
+            <div className="hidden lg:flex items-center gap-2">
               <span className="px-2 py-1 rounded-full border border-zinc-800 bg-zinc-950/60">
-                <Sparkles className="w-3 h-3 inline mr-1 text-indigo-400" /> {provider.name}
+                <FolderOpen className="w-3 h-3 inline mr-1" /> 曲库目录 {roots.length}
               </span>
-            ) : null}
+              {provider ? (
+                <span className="px-2 py-1 rounded-full border border-zinc-800 bg-zinc-950/60">
+                  <Sparkles className="w-3 h-3 inline mr-1 text-indigo-400" /> {provider.name}
+                </span>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowProviderManager(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs text-indigo-200 cursor-pointer"
+              title="上传 Provider 包、管理下载源实例"
+            >
+              <Puzzle className="w-3.5 h-3.5" /> 下载源管理
+            </button>
           </div>
         </div>
       </header>
@@ -770,8 +868,19 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
         )}
 
         {!provider ? (
-          <div className="rounded-2xl border border-dashed border-zinc-700 p-10 text-center text-xs text-zinc-400">
-            当前没有可用的下载源。
+          <div className="rounded-2xl border border-dashed border-zinc-700 p-10 text-center space-y-3">
+            <Puzzle className="w-8 h-8 mx-auto text-zinc-600" />
+            <div className="text-sm font-medium text-zinc-200">还没有可用的下载源</div>
+            <p className="text-xs text-zinc-400 max-w-xl mx-auto leading-relaxed">
+              当前版本不预装任何 Provider。请先点击右上角「下载源管理」，上传 Provider 包（ZIP），再创建、配置并启用一个实例。
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowProviderManager(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs cursor-pointer"
+            >
+              <Puzzle className="w-3.5 h-3.5" /> 打开下载源管理
+            </button>
           </div>
         ) : (
           <>
@@ -829,6 +938,18 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
 
               <div className="flex flex-wrap items-end gap-3">
                 <label className="space-y-1.5 text-[11px] text-zinc-400">
+                  <span>下载源</span>
+                  <select
+                    value={provider.id}
+                    onChange={(e) => handleProviderChange(e.target.value)}
+                    className="block rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500 min-w-36 max-w-56"
+                  >
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1.5 text-[11px] text-zinc-400">
                   <span>音乐源</span>
                   <select
                     value={source}
@@ -861,7 +982,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                       <option value="">选择历史批次</option>
                       {importHistory.map((h) => (
                         <option key={h.id} value={h.id}>
-                          {formatTime(h.created_at)} · {h.total} 首 · {sourceOptions.find((s) => s.key === h.source)?.name || h.source}
+                          {formatTime(h.created_at)} · {h.total} 首 · {providers.find((p) => p.id === h.provider_id)?.name || h.provider_id.slice(0, 8)} / {h.source}
                         </option>
                       ))}
                     </select>
@@ -914,6 +1035,18 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                     <h3 className="text-xs font-semibold text-zinc-200">下载与归档设置</h3>
                     <span className="text-[11px] text-zinc-500">已勾选 {readySelected.length} 首</span>
                   </div>
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-950/50 px-3 py-2.5 text-[11px] text-zinc-400 space-y-1">
+                    <div className="flex items-start gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 mt-0.5 text-indigo-400 shrink-0" />
+                      <span className="break-all">
+                        下载工作目录：
+                        <code className="text-zinc-200">{downloadDir || '在曲库设置中配置（默认位于数据目录 downloads 子目录）'}</code>
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-zinc-500 pl-5">
+                      该目录必须独立于所有曲库根目录；下载中、标签写入和待归档文件都不会进入音乐目录，可在曲库「设置」中修改。
+                    </div>
+                  </div>
 
                   {roots.length === 0 && (
                     <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-200">
@@ -955,7 +1088,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                         className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
                       >
                         <option value="rename">自动编号（不覆盖）</option>
-                        <option value="skip">跳过并留在收件箱</option>
+                        <option value="skip">跳过并留在下载目录</option>
                       </select>
                     </label>
                     <label className="space-y-1.5 text-[11px] text-zinc-400">
@@ -1005,10 +1138,10 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
 
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/50 px-3 py-3">
                     <p className="text-[11px] text-zinc-400 leading-relaxed max-w-3xl">
-                      文件先校验并进入所选根目录的 <code className="text-zinc-200">{'TagFlow下载收件箱'}</code>，再按模板归档到其中的子目录。
+                      文件先校验并写入独立下载工作目录；只有开启自动归档且元数据完整时，才会按模板移入所选曲库根目录。
                       {autoArchive
-                        ? ' 关闭自动归档时，已确认曲目会停在收件箱等待你在曲库中人工提交。'
-                        : ' 当前已关闭自动归档：下载完成后只暂存到收件箱，不会写入最终目录。'}
+                        ? ' 若归档因冲突或元数据不足失败，文件会保留在下载目录，可在下方任务条目中手动归档。'
+                        : ' 当前已关闭自动归档：下载完成后只保留在下载目录，任务条目中会出现「归档到曲库」按钮。'}
                       同名文件不会被覆盖。
                     </p>
                     <button
@@ -1027,6 +1160,9 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                 </div>
               </section>
             )}
+
+          </>
+        )}
 
             <section className="rounded-2xl border border-zinc-800 bg-zinc-900/80 p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1164,17 +1300,14 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                             />
                           </div>
                           <div className="text-[10px] text-zinc-500 break-all">
-                            模板：<span className="font-mono">{activeJob.template}</span> · 冲突策略：{activeJob.conflict_policy === 'rename' ? '自动编号' : '跳过并留在收件箱'} · 自动归档：{activeJob.auto_archive ? '开启' : '关闭'} · 歌词：{activeJob.fetch_lyrics ? '获取' : '不获取'} · 封面：{activeJob.fetch_cover ? '获取' : '不获取'}
+                            模板：<span className="font-mono">{activeJob.template}</span> · 冲突策略：{activeJob.conflict_policy === 'rename' ? '自动编号' : '跳过并留在下载目录'} · 自动归档：{activeJob.auto_archive ? '开启' : '关闭'} · 歌词：{activeJob.fetch_lyrics ? '获取' : '不获取'} · 封面：{activeJob.fetch_cover ? '获取' : '不获取'}
                           </div>
                         </div>
                         {activeJob.review_count > 0 && (
                           <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                             <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                             <span>
-                              有 {activeJob.review_count} 首曲目已暂存到收件箱，等待人工确认。
-                              <button type="button" onClick={onBack} className="underline underline-offset-2 hover:text-amber-100 ml-1 cursor-pointer">
-                                返回曲库审核提交
-                              </button>
+                              有 {activeJob.review_count} 首曲目已完成下载但保留在下载目录。请在下方任务条目中点击「归档到曲库」，或检查元数据后重新匹配。
                             </span>
                           </div>
                         )}
@@ -1191,13 +1324,18 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                 </div>
               </div>
             </section>
-          </>
-        )}
 
         <p className="text-[10px] text-zinc-600 text-center pb-4 leading-relaxed">
           下载内容仅供个人合法使用，请遵守音乐源服务条款与著作权规定；不提供绕过付费、登录或 DRM 的能力。
         </p>
       </main>
+      <ProviderManager
+        open={showProviderManager}
+        onClose={() => setShowProviderManager(false)}
+        onChanged={() => {
+          refreshProviders().catch((err: any) => setError(err.message || '刷新下载源失败'));
+        }}
+      />
     </div>
   );
 }
