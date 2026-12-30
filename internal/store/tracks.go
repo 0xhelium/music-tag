@@ -775,6 +775,23 @@ func (s *Store) ListAllTrackBasics() ([]model.Track, error) {
 	return out, rows.Err()
 }
 
+// ListAllTrackMatchSummaries loads lightweight track metadata used for fast library duplicate matching.
+func (s *Store) ListAllTrackMatchSummaries() ([]model.Track, error) {
+	rows, err := s.db.Query(`SELECT id, file_name, title, artist, album, format, bitrate FROM tracks`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]model.Track, 0)
+	for rows.Next() {
+		var t model.Track
+		if err := rows.Scan(&t.ID, &t.FileName, &t.Title, &t.Artist, &t.Album, &t.Format, &t.BitRate); err == nil {
+			out = append(out, t)
+		}
+	}
+	return out, rows.Err()
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1

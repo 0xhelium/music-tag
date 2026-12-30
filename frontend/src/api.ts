@@ -11,6 +11,7 @@ import type {
   CommitBatch,
   DownloadImport,
   DownloadJob,
+  DownloadLibraryMatch,
   DownloadProviderInstance,
   DownloadProviderDescriptor,
   DuplicatesResponse,
@@ -394,6 +395,15 @@ export const api = {
     request<{ imports: DownloadImport[] }>(`/api/download/imports?limit=${limit}`),
   getDownloadImport: (id: string) =>
     request<DownloadImport>(`/api/download/imports/${encodeURIComponent(id)}`),
+  downloadImportLibraryMatches: (id: string) =>
+    request<{ import_id: string; matches: Record<string, DownloadLibraryMatch> }>(
+      `/api/download/imports/${encodeURIComponent(id)}/library-matches`
+    ),
+  selectAllFirstDownloadCandidates: (id: string) =>
+    request<{ selected_count: number; import: DownloadImport }>(
+      `/api/download/imports/${encodeURIComponent(id)}/select-all-first`,
+      { method: 'POST' }
+    ),
   selectDownloadCandidate: (importId: string, itemId: string, candidateIndex: number) =>
     request<DownloadImport>(
       `/api/download/imports/${encodeURIComponent(importId)}/items/${encodeURIComponent(itemId)}/select`,
@@ -431,6 +441,11 @@ export const api = {
     request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   retryFailedDownloadItems: (id: string) =>
     request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}/retry-failed`, { method: 'POST' }),
+  archiveAllDownloadJobItems: (id: string, conflictPolicy?: 'skip' | 'rename') =>
+    request<{ archived_count: number; failed_count: number; job: DownloadJob }>(
+      `/api/download/jobs/${encodeURIComponent(id)}/archive-all`,
+      { method: 'POST', body: JSON.stringify(conflictPolicy ? { conflict_policy: conflictPolicy } : {}) }
+    ),
 
   uploadAudio: (
     files: File[],

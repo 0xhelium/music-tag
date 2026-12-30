@@ -196,6 +196,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/download/imports", s.handleCreateDownloadImport)
 	s.mux.HandleFunc("GET /api/download/imports", s.handleListDownloadImports)
 	s.mux.HandleFunc("GET /api/download/imports/{id}", s.handleGetDownloadImport)
+	s.mux.HandleFunc("GET /api/download/imports/{id}/library-matches", s.handleDownloadImportLibraryMatches)
+	s.mux.HandleFunc("POST /api/download/imports/{id}/select-all-first", s.handleSelectAllFirstCandidates)
 	s.mux.HandleFunc("POST /api/download/imports/{id}/items/{itemId}/select", s.handleSelectDownloadCandidate)
 	s.mux.HandleFunc("POST /api/download/imports/{id}/items/{itemId}/retry", s.handleRetryDownloadImportItem)
 	s.mux.HandleFunc("POST /api/download/jobs", s.handleCreateDownloadJob)
@@ -205,6 +207,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/resume", s.handleResumeDownloadJob)
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/cancel", s.handleCancelDownloadJob)
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/retry-failed", s.handleRetryFailedDownloadItems)
+	s.mux.HandleFunc("POST /api/download/jobs/{id}/archive-all", s.handleArchiveAllDownloadItems)
 	s.mux.HandleFunc("POST /api/download/jobs/{id}/items/{itemId}/archive", s.handleArchiveDownloadItem)
 
 	// Jobs & Batch Review

@@ -458,6 +458,16 @@ export interface DownloadCandidate {
   note?: string;
 }
 
+export interface DownloadLibraryMatch {
+  track_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  format: string;
+  bit_rate: number;
+  file_name: string;
+}
+
 export interface DownloadImportItem {
   id: string;
   import_id: string;
