@@ -33,7 +33,7 @@ type ArtistMergeSuggestion struct {
 	Confidence    int                `json:"confidence"`
 }
 
-var reCollabSep = regexp.MustCompile(`(?i)(\s*/\s*|\s*&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+x\s+|、|,|，|\s*\+\s*)`)
+var reCollabSep = regexp.MustCompile(`(?i)(\s*[/／|｜]\s*|\s*[&＆]\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+x\s+|、|,|，|;|；|\s*\+\s*)`)
 
 func isCollaborationArtist(name string) bool {
 	return reCollabSep.MatchString(name)

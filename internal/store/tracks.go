@@ -4,11 +4,13 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/tagflow/music-tag/internal/model"
+	"github.com/tagflow/music-tag/internal/tagger"
 )
 
 func (s *Store) ListRoots() ([]model.LibraryRoot, error) {
@@ -346,8 +348,19 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 		if f.Artist == "__EMPTY__" {
 			where = append(where, "TRIM(artist) = ''")
 		} else {
-			where = append(where, "(artist = ? OR album_artist = ?)")
-			args = append(args, f.Artist, f.Artist)
+			matchIDs, mErr := s.findTrackIDsByArtist(f.Artist)
+			if mErr != nil {
+				return nil, 0, mErr
+			}
+			if len(matchIDs) == 0 {
+				return make([]model.Track, 0), 0, nil
+			}
+			ph := make([]string, len(matchIDs))
+			for i, id := range matchIDs {
+				ph[i] = "?"
+				args = append(args, id)
+			}
+			where = append(where, "id IN ("+strings.Join(ph, ",")+")")
 		}
 	}
 
@@ -589,31 +602,87 @@ ORDER BY CASE WHEN TRIM(album) = '' THEN 1 ELSE 0 END, album COLLATE NOCASE ASC`
 	}
 	albRows.Close()
 
-	// 3. Artist facets (joined with cached artist avatars)
-	artRows, err := s.db.Query(`
-SELECT
-	t.artist,
-	COUNT(*),
-	COUNT(DISTINCT CASE WHEN TRIM(t.album) != '' THEN t.album END),
-	COALESCE(SUM(CASE WHEN t.status = 'staged' THEN 1 ELSE 0 END), 0),
-	COALESCE(a.avatar_blob, ''),
-	COALESCE(a.source, ''),
-	COALESCE(a.exported_path, '')
-FROM tracks t
-LEFT JOIN artists a ON a.name = t.artist
-GROUP BY t.artist
-ORDER BY CASE WHEN TRIM(t.artist) = '' THEN 1 ELSE 0 END, COUNT(*) DESC, t.artist COLLATE NOCASE ASC`)
+	// 3. Artist facets: split multi-artist strings into individual solo artists (Navidrome-style)
+	// and join with cached artist avatars.
+	type avatarInfo struct {
+		blob     string
+		source   string
+		exported string
+	}
+	avatarMap := make(map[string]avatarInfo)
+	if avRows, avErr := s.db.Query(`SELECT name, COALESCE(avatar_blob, ''), COALESCE(source, ''), COALESCE(exported_path, '') FROM artists`); avErr == nil {
+		for avRows.Next() {
+			var n string
+			var info avatarInfo
+			if err := avRows.Scan(&n, &info.blob, &info.source, &info.exported); err == nil && strings.TrimSpace(n) != "" {
+				avatarMap[strings.ToLower(strings.TrimSpace(n))] = info
+			}
+		}
+		avRows.Close()
+	}
+
+	artRows, err := s.db.Query(`SELECT artist, album, status FROM tracks`)
 	if err != nil {
 		return res, err
 	}
+	type artistAgg struct {
+		name        string
+		trackCount  int
+		stagedCount int
+		albums      map[string]struct{}
+	}
+	aggMap := make(map[string]*artistAgg)
 	for artRows.Next() {
-		var a model.ArtistFacet
-		if err := artRows.Scan(&a.Artist, &a.TrackCount, &a.AlbumCount, &a.StagedCount, &a.AvatarBlob, &a.AvatarSource, &a.ExportedPath); err == nil {
-			a.HasAvatar = a.AvatarBlob != ""
-			res.Artists = append(res.Artists, a)
+		var rawArtist, album, status string
+		if err := artRows.Scan(&rawArtist, &album, &status); err != nil {
+			continue
+		}
+		parts := tagger.SplitArtists(rawArtist)
+		if len(parts) == 0 {
+			parts = []string{""}
+		}
+		alb := strings.TrimSpace(album)
+		isStaged := status == "staged"
+		for _, p := range parts {
+			key := strings.ToLower(p)
+			agg, ok := aggMap[key]
+			if !ok {
+				agg = &artistAgg{name: p, albums: make(map[string]struct{})}
+				aggMap[key] = agg
+			}
+			agg.trackCount++
+			if isStaged {
+				agg.stagedCount++
+			}
+			if alb != "" {
+				agg.albums[alb] = struct{}{}
+			}
 		}
 	}
 	artRows.Close()
+
+	for key, agg := range aggMap {
+		av := avatarMap[key]
+		res.Artists = append(res.Artists, model.ArtistFacet{
+			Artist:       agg.name,
+			TrackCount:   agg.trackCount,
+			AlbumCount:   len(agg.albums),
+			StagedCount:  agg.stagedCount,
+			HasAvatar:    av.blob != "",
+			AvatarBlob:   av.blob,
+			AvatarSource: av.source,
+			ExportedPath: av.exported,
+		})
+	}
+	sort.Slice(res.Artists, func(i, j int) bool {
+		if (res.Artists[i].Artist == "") != (res.Artists[j].Artist == "") {
+			return res.Artists[i].Artist != ""
+		}
+		if res.Artists[i].TrackCount != res.Artists[j].TrackCount {
+			return res.Artists[i].TrackCount > res.Artists[j].TrackCount
+		}
+		return strings.ToLower(res.Artists[i].Artist) < strings.ToLower(res.Artists[j].Artist)
+	})
 
 	return res, nil
 }

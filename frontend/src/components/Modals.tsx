@@ -240,6 +240,18 @@ export function BatchEditModal({
   const [renameTpl, setRenameTpl] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // Reset form inputs every time the modal opens so previous batch edits never leak onto new tracks
+  useEffect(() => {
+    if (open) {
+      setAlbum('');
+      setAlbumArtist('');
+      setArtist('');
+      setYear('');
+      setGenre('');
+      setRenameTpl('');
+    }
+  }, [open]);
+
   const previewName = (t: Track) => {
     if (!renameTpl.trim()) return t.file_name;
     const extIdx = t.file_name.lastIndexOf('.');
@@ -768,6 +780,46 @@ export function SettingsModal({
               />
               <span className="text-zinc-200">自动将刮削结果中的繁体中文转为简体中文（自动跳过日文曲目）</span>
             </label>
+          </div>
+
+          <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950/50 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">多艺术家规范与多值标签</span>
+              <span className="text-[10px] text-zinc-500">自动保护 AC/DC、Simon &amp; Garfunkel 等乐队名</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+              <label className="space-y-1">
+                <span className="text-zinc-400">多艺术家统一分隔符</span>
+                <select
+                  value={cfg.artist_separator ?? ' / '}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      artist_separator: e.target.value as ' / ' | '/' | '; ',
+                    })
+                  }
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+                >
+                  <option value=" / ">斜杠加空格 &quot; / &quot;（推荐，如 周杰伦 / 费玉清）</option>
+                  <option value="/">紧凑斜杠 &quot;/&quot;（如 周杰伦/费玉清）</option>
+                  <option value="; ">分号加空格 &quot;; &quot;（如 周杰伦; 费玉清）</option>
+                </select>
+              </label>
+              <label className="flex items-start gap-2 pt-3 sm:pt-4 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.write_multi_artists ?? true}
+                  onChange={(e) => setCfg({ ...cfg, write_multi_artists: e.target.checked })}
+                  className="accent-indigo-500 mt-0.5 shrink-0"
+                />
+                <span className="text-zinc-200 leading-snug">
+                  同时写入标准多值 <code className="font-mono text-indigo-300">ARTISTS</code> 标签
+                  <span className="block text-[10px] text-zinc-500">
+                    Navidrome / Jellyfin 原生将合唱曲关联到每位参与歌手
+                  </span>
+                </span>
+              </label>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

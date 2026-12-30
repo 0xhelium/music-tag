@@ -259,6 +259,9 @@ func (s *Store) GetSettings() (model.AppSettings, error) {
 	} else if def.ScrapeMaxRetries > 6 {
 		def.ScrapeMaxRetries = 6
 	}
+	if def.ArtistSeparator != " / " && def.ArtistSeparator != "/" && def.ArtistSeparator != "; " {
+		def.ArtistSeparator = " / "
+	}
 	return def, nil
 }
 

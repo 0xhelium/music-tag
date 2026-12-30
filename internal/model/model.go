@@ -272,6 +272,8 @@ type AppSettings struct {
 	ScrapeDelayMs       int      `json:"scrape_delay_ms"`    // default 600ms per-source pacing
 	ScrapeMaxRetries    int      `json:"scrape_max_retries"` // default 3 (0..6) on rate-limit/5xx
 	AutoSimplified      bool     `json:"auto_simplified"`    // convert Traditional Chinese to Simplified Chinese
+	ArtistSeparator     string   `json:"artist_separator"`   // unified multi-artist display separator: " / " | "/" | "; "
+	WriteMultiArtists   bool     `json:"write_multi_artists"` // also write standard multi-valued ARTISTS tag (for Navidrome/Jellyfin)
 	LyricsMode          string   `json:"lyrics_mode"`        // embedded | sidecar | both
 	WriteLrcTrans       bool     `json:"write_lrc_trans"`    // merge translated lyrics
 	RenameTemplate      string   `json:"rename_template"`    // e.g. "{artist} - {title}"
@@ -298,6 +300,8 @@ func DefaultSettings() AppSettings {
 		ScrapeDelayMs:     300,
 		ScrapeMaxRetries:  2,
 		AutoSimplified:    true,
+		ArtistSeparator:   " / ",
+		WriteMultiArtists: true,
 		LyricsMode:        "embedded",
 		WriteLrcTrans:     true,
 		RenameTemplate:    "{track} - {title}",

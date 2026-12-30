@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
+	"github.com/tagflow/music-tag/internal/tagger"
 )
 
 type ScrapeOutcome struct {
@@ -559,6 +560,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 				if settings.AutoSimplified {
 					NormalizeCandidateSimplified(&res.cands[i])
 				}
+				normalizeCandidateArtists(&res.cands[i], settings.ArtistSeparator)
 				res.cands[i].Confidence = scoreCandidate(q, res.cands[i])
 				res.cands[i].MatchNotes = buildMatchNotes(q, res.cands[i])
 				if isMismatch {
@@ -573,6 +575,7 @@ func (e *Engine) ScrapeTrack(ctx context.Context, track model.Track, settings mo
 					if settings.AutoSimplified {
 						NormalizeCandidateSimplified(&res.fCands[i])
 					}
+					normalizeCandidateArtists(&res.fCands[i], settings.ArtistSeparator)
 					res.fCands[i].Confidence = scoreCandidate(fq, res.fCands[i])
 					res.fCands[i].MatchNotes = "文件名线索 · " + buildMatchNotes(fq, res.fCands[i])
 					allCands = append(allCands, res.fCands[i])
@@ -827,10 +830,11 @@ func (e *Engine) FetchByURL(ctx context.Context, rawURL string, track model.Trac
 			Traces:       traces,
 		}
 	}
-	if settings.AutoSimplified {
-		for i := range cands {
+	for i := range cands {
+		if settings.AutoSimplified {
 			NormalizeCandidateSimplified(&cands[i])
 		}
+		normalizeCandidateArtists(&cands[i], settings.ArtistSeparator)
 	}
 
 	best := cands[0]
@@ -1231,6 +1235,19 @@ func minDuration(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
+}
+
+func normalizeCandidateArtists(c *model.Candidate, sep string) {
+	if c == nil {
+		return
+	}
+	sep = tagger.NormalizeArtistSeparator(sep)
+	if norm, _, changed := tagger.NormalizeArtistString(c.Tags.Artist, sep); changed {
+		c.Tags.Artist = norm
+	}
+	if norm, _, changed := tagger.NormalizeArtistString(c.Tags.AlbumArtist, sep); changed {
+		c.Tags.AlbumArtist = norm
+	}
 }
 
 func completenessScore(c model.Candidate) int {

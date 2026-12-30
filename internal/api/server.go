@@ -174,6 +174,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/artists/batch-scrape", s.handleBatchScrapeArtists)
 	s.mux.HandleFunc("POST /api/artists/ai-detect", s.handleAIDetectArtists)
 	s.mux.HandleFunc("POST /api/artists/merge-stage", s.handleMergeStageArtists)
+	s.mux.HandleFunc("GET /api/artists/multi-preview", s.handleMultiArtistPreview)
+	s.mux.HandleFunc("POST /api/artists/multi-stage", s.handleMultiArtistStage)
 	s.mux.HandleFunc("POST /api/demo/seed", s.handleSeedDemo)
 
 	// Embedded WebUI static SPA
@@ -1327,14 +1329,16 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		}
 
 		writeReq := tagger.WriteRequest{
-			FilePath:       tr.FilePath,
-			Tags:           sc.Proposed,
-			UpdateFields:   sc.AcceptedFields,
-			CoverBytes:     newCoverBytes,
-			LyricsMode:     settings.LyricsMode,
-			TargetFileName: sc.TargetFileName,
-			TargetPath:     targetAbsPath,
-			StopCleanupDir: stopCleanupDir,
+			FilePath:          tr.FilePath,
+			Tags:              sc.Proposed,
+			UpdateFields:      sc.AcceptedFields,
+			CoverBytes:        newCoverBytes,
+			LyricsMode:        settings.LyricsMode,
+			ArtistSeparator:   settings.ArtistSeparator,
+			WriteMultiArtists: settings.WriteMultiArtists,
+			TargetFileName:    sc.TargetFileName,
+			TargetPath:        targetAbsPath,
+			StopCleanupDir:    stopCleanupDir,
 		}
 		pureMove := !tagger.NeedsTagOrCoverWrite(writeReq)
 
@@ -1634,6 +1638,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	} else if cfg.ScrapeMaxRetries > 6 {
 		cfg.ScrapeMaxRetries = 6
 	}
+	cfg.ArtistSeparator = tagger.NormalizeArtistSeparator(cfg.ArtistSeparator)
 	if err := s.store.SaveSettings(cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

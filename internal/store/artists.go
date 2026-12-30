@@ -3,11 +3,60 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/tagflow/music-tag/internal/model"
+	"github.com/tagflow/music-tag/internal/tagger"
 )
+
+func artistMatchesTarget(raw, target string) bool {
+	raw = strings.TrimSpace(raw)
+	target = strings.TrimSpace(target)
+	if raw == "" || target == "" {
+		return false
+	}
+	if strings.EqualFold(raw, target) {
+		return true
+	}
+	for _, p := range tagger.SplitArtists(raw) {
+		if strings.EqualFold(p, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// findTrackIDsByArtist returns IDs of tracks whose artist or album_artist matches target
+// either directly or as one of the individual artists inside a multi-artist tag.
+func (s *Store) findTrackIDsByArtist(target string) ([]string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil, nil
+	}
+	like := "%" + strings.ToLower(target) + "%"
+	rows, err := s.db.Query(`
+SELECT id, artist, album_artist
+FROM tracks
+WHERE LOWER(artist) LIKE ? OR LOWER(album_artist) LIKE ?`, like, like)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id, artist, albumArtist string
+		if err := rows.Scan(&id, &artist, &albumArtist); err != nil {
+			continue
+		}
+		if artistMatchesTarget(artist, target) || artistMatchesTarget(albumArtist, target) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
 
 func (s *Store) UpsertArtistProfile(p model.ArtistProfile) error {
 	p.Name = strings.TrimSpace(p.Name)
@@ -43,9 +92,30 @@ FROM artists WHERE name = ?`, name).Scan(
 		return out, err
 	}
 
-	_ = s.db.QueryRow(`
-SELECT COUNT(*), COUNT(DISTINCT CASE WHEN TRIM(album) != '' THEN album END)
-FROM tracks WHERE artist = ? OR album_artist = ?`, name, name).Scan(&out.TrackCount, &out.AlbumCount)
+	// Count tracks & distinct albums across solo and multi-artist collaborations
+	like := "%" + strings.ToLower(name) + "%"
+	rows, qErr := s.db.Query(`
+SELECT artist, album_artist, album
+FROM tracks
+WHERE LOWER(artist) LIKE ? OR LOWER(album_artist) LIKE ?`, like, like)
+	if qErr == nil {
+		albums := make(map[string]struct{})
+		for rows.Next() {
+			var artist, albumArtist, album string
+			if err := rows.Scan(&artist, &albumArtist, &album); err != nil {
+				continue
+			}
+			if !artistMatchesTarget(artist, name) && !artistMatchesTarget(albumArtist, name) {
+				continue
+			}
+			out.TrackCount++
+			if alb := strings.TrimSpace(album); alb != "" {
+				albums[alb] = struct{}{}
+			}
+		}
+		rows.Close()
+		out.AlbumCount = len(albums)
+	}
 
 	out.DetectedDir = s.DetectArtistDirectory(name)
 	return out, nil
@@ -114,27 +184,69 @@ func (s *Store) ListArtistsMissingAvatar(limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`
-SELECT t.artist
-FROM tracks t
-LEFT JOIN artists a ON a.name = t.artist
-WHERE TRIM(t.artist) != ''
-  AND (a.avatar_blob IS NULL OR a.avatar_blob = '')
-GROUP BY t.artist
-ORDER BY COUNT(*) DESC
-LIMIT ?`, limit)
+	// Load existing artists that already have avatars
+	hasAvatar := make(map[string]bool)
+	if aRows, err := s.db.Query(`SELECT name FROM artists WHERE avatar_blob IS NOT NULL AND avatar_blob != ''`); err == nil {
+		for aRows.Next() {
+			var n string
+			if err := aRows.Scan(&n); err == nil && strings.TrimSpace(n) != "" {
+				hasAvatar[strings.ToLower(strings.TrimSpace(n))] = true
+			}
+		}
+		aRows.Close()
+	}
+
+	// Aggregate individual split artists by track count so batch scraping only targets solo artists
+	rows, err := s.db.Query(`SELECT TRIM(artist) FROM tracks WHERE TRIM(artist) != ''`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]string, 0)
+
+	type stat struct {
+		name  string
+		count int
+	}
+	counts := make(map[string]*stat)
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err == nil && strings.TrimSpace(name) != "" {
-			out = append(out, name)
+		var raw string
+		if err := rows.Scan(&raw); err != nil || raw == "" {
+			continue
+		}
+		for _, p := range tagger.SplitArtists(raw) {
+			key := strings.ToLower(p)
+			if hasAvatar[key] {
+				continue
+			}
+			if st, ok := counts[key]; ok {
+				st.count++
+			} else {
+				counts[key] = &stat{name: p, count: 1}
+			}
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	list := make([]*stat, 0, len(counts))
+	for _, st := range counts {
+		list = append(list, st)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].count != list[j].count {
+			return list[i].count > list[j].count
+		}
+		return strings.ToLower(list[i].name) < strings.ToLower(list[j].name)
+	})
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	out := make([]string, 0, len(list))
+	for _, st := range list {
+		out = append(out, st.name)
+	}
+	return out, nil
 }
 
 type ArtistNameStat struct {
@@ -152,6 +264,28 @@ SELECT name, COUNT(DISTINCT track_id) AS cnt FROM (
 	SELECT id AS track_id, TRIM(album_artist) AS name FROM tracks WHERE TRIM(album_artist) != ''
 )
 GROUP BY name
+ORDER BY cnt DESC, name COLLATE NOCASE ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ArtistNameStat, 0)
+	for rows.Next() {
+		var it ArtistNameStat
+		if err := rows.Scan(&it.Name, &it.TrackCount); err == nil && it.Name != "" {
+			out = append(out, it)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListTrackArtistCounts returns distinct non-empty tracks.artist strings with their track counts.
+func (s *Store) ListTrackArtistCounts() ([]ArtistNameStat, error) {
+	rows, err := s.db.Query(`
+SELECT TRIM(artist) AS name, COUNT(*) AS cnt
+FROM tracks
+WHERE TRIM(artist) != ''
+GROUP BY TRIM(artist)
 ORDER BY cnt DESC, name COLLATE NOCASE ASC`)
 	if err != nil {
 		return nil, err

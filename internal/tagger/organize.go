@@ -136,13 +136,7 @@ func FormatOrganizeRelPath(opts OrganizeOptions, tags model.TagFields, origFileN
 }
 
 func extractPrimaryArtist(s string) string {
-	s = strings.TrimSpace(s)
-	for _, sep := range []string{" / ", "/", "、", ",", ";", " feat. ", " ft. "} {
-		if idx := strings.Index(s, sep); idx > 0 {
-			return strings.TrimSpace(s[:idx])
-		}
-	}
-	return s
+	return PrimaryArtist(s)
 }
 
 func sanitizePathSegment(seg string) string {

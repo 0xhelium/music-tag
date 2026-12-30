@@ -2,6 +2,7 @@ import type {
   AIAnalysis,
   AppSettings,
   ArtistDetectResponse,
+  MultiArtistPreviewResponse,
   ArtistProfile,
   AuthStatus,
   AuthUser,
@@ -278,6 +279,19 @@ export const api = {
     request<{ groups_applied: number; staged_count: number }>('/api/artists/merge-stage', {
       method: 'POST',
       body: JSON.stringify({ merges }),
+    }),
+  multiArtistPreview: (sep?: string) =>
+    request<MultiArtistPreviewResponse>(
+      `/api/artists/multi-preview${sep ? `?sep=${encodeURIComponent(sep)}` : ''}`
+    ),
+  multiArtistStage: (payload: {
+    separator: string;
+    sync_primary_album_artist: boolean;
+    items: { raw_artist: string; normalized: string }[];
+  }) =>
+    request<{ groups_applied: number; staged_count: number }>('/api/artists/multi-stage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   coverProxyUrl: (rawUrl: string) => `/api/cover-proxy?url=${encodeURIComponent(rawUrl)}`,

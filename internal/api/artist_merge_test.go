@@ -210,3 +210,124 @@ func TestArtistMergeDetectRulesAIAndStage(t *testing.T) {
 		t.Fatalf("collaboration track 7 should not have been touched: %+v", t7)
 	}
 }
+
+func TestMultiArtistPreviewAndStage(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(tmp)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	musicDir := filepath.Join(tmp, "music")
+	root, err := st.AddRoot(musicDir, "music")
+	if err != nil {
+		t.Fatalf("add root: %v", err)
+	}
+
+	t1 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "1.mp3"), FileName: "1.mp3", DirName: "music", Format: "MP3", Title: "千里之外", Artist: "周杰伦、费玉清", Album: "依然范特西", AlbumArtist: "周杰伦、费玉清"}
+	t2 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "2.mp3"), FileName: "2.mp3", DirName: "music", Format: "MP3", Title: "小酒窝", Artist: "林俊杰 & 蔡卓妍", Album: "JJ陆", AlbumArtist: "Various Artists"}
+	t3 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "3.mp3"), FileName: "3.mp3", DirName: "music", Format: "MP3", Title: "珊瑚海", Artist: "周杰伦 / 梁心颐", Album: "十一月的萧邦", AlbumArtist: "周杰伦"}
+	t4 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "4.mp3"), FileName: "4.mp3", DirName: "music", Format: "MP3", Title: "Back in Black", Artist: "AC/DC", Album: "Back in Black", AlbumArtist: "AC/DC"}
+	for _, tr := range []*model.Track{t1, t2, t3, t4} {
+		if err := st.UpsertTrack(tr); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+	}
+
+	eng := scraper.NewEngine("")
+	jm := jobs.NewManager(st, eng, 2, 15)
+	srv := NewServer(st, eng, jm)
+	srv.SetAuthEnabled(false)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Preview multi-artist tracks with default " / "
+	resp, err := http.Get(ts.URL + "/api/artists/multi-preview")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /api/artists/multi-preview failed: %v %v", resp, err)
+	}
+	var prev struct {
+		Separator             string             `json:"separator"`
+		NeedsFixGroups        int                `json:"needs_fix_groups"`
+		AlreadyStandardGroups int                `json:"already_standard_groups"`
+		Groups                []MultiArtistGroup `json:"groups"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&prev)
+	resp.Body.Close()
+
+	if prev.Separator != " / " || prev.NeedsFixGroups != 2 || prev.AlreadyStandardGroups != 1 || len(prev.Groups) != 3 {
+		t.Fatalf("unexpected multi-artist preview (AC/DC must be excluded): %+v", prev)
+	}
+
+	// 2. Stage the 2 inconsistent groups with sync_primary_album_artist=true
+	reqBody := map[string]any{
+		"separator":                 " / ",
+		"sync_primary_album_artist": true,
+		"items": []map[string]string{
+			{"raw_artist": "周杰伦、费玉清", "normalized": "周杰伦 / 费玉清"},
+			{"raw_artist": "林俊杰 & 蔡卓妍", "normalized": "林俊杰 / 蔡卓妍"},
+		},
+	}
+	raw, _ := json.Marshal(reqBody)
+	resp, err = http.Post(ts.URL+"/api/artists/multi-stage", "application/json", bytes.NewReader(raw))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /api/artists/multi-stage failed: %v %v", resp, err)
+	}
+	var stageOut struct {
+		GroupsApplied int `json:"groups_applied"`
+		StagedCount   int `json:"staged_count"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&stageOut)
+	resp.Body.Close()
+
+	if stageOut.GroupsApplied != 2 || stageOut.StagedCount != 2 {
+		t.Fatalf("expected 2 groups / 2 staged, got %+v", stageOut)
+	}
+
+	// Track 1: AlbumArtist matched raw multi-artist -> synced to primary "周杰伦"
+	got1, _ := st.GetTrack(t1.ID)
+	if got1 == nil || got1.Staged == nil || got1.Staged.Proposed.Artist != "周杰伦 / 费玉清" || got1.Staged.Proposed.AlbumArtist != "周杰伦" {
+		t.Fatalf("expected track 1 artist normalized and album_artist synced to 周杰伦, got %+v", got1)
+	}
+	// Track 2: AlbumArtist was "Various Artists" -> preserved!
+	got2, _ := st.GetTrack(t2.ID)
+	if got2 == nil || got2.Staged == nil || got2.Staged.Proposed.Artist != "林俊杰 / 蔡卓妍" || got2.Staged.Proposed.AlbumArtist != "Various Artists" {
+		t.Fatalf("expected track 2 artist normalized while preserving Various Artists, got %+v", got2)
+	}
+
+	// 3. Verify GET /api/facets splits multi-artists into solo entries (and keeps AC/DC intact)
+	fResp, err := http.Get(ts.URL + "/api/facets")
+	if err != nil || fResp.StatusCode != 200 {
+		t.Fatalf("GET /api/facets failed: %v %v", fResp, err)
+	}
+	var facets model.LibraryFacets
+	_ = json.NewDecoder(fResp.Body).Decode(&facets)
+	fResp.Body.Close()
+
+	artistCounts := make(map[string]int)
+	for _, a := range facets.Artists {
+		artistCounts[a.Artist] = a.TrackCount
+	}
+	if artistCounts["周杰伦"] != 2 || artistCounts["费玉清"] != 1 || artistCounts["林俊杰"] != 1 || artistCounts["蔡卓妍"] != 1 || artistCounts["AC/DC"] != 1 {
+		t.Fatalf("expected split solo artist facets, got %+v", artistCounts)
+	}
+	if _, hasCombo := artistCounts["周杰伦 / 梁心颐"]; hasCombo {
+		t.Fatalf("combo artist should not appear as a separate entry in sidebar facets: %+v", artistCounts)
+	}
+
+	// 4. Verify GET /api/tracks?artist=周杰伦 matches both multi-artist collaborations
+	trResp, err := http.Get(ts.URL + "/api/tracks?artist=%E5%91%A8%E6%9D%B0%E4%BC%A6")
+	if err != nil || trResp.StatusCode != 200 {
+		t.Fatalf("GET /api/tracks?artist=周杰伦 failed: %v %v", trResp, err)
+	}
+	var listOut struct {
+		Total  int           `json:"total"`
+		Tracks []model.Track `json:"tracks"`
+	}
+	_ = json.NewDecoder(trResp.Body).Decode(&listOut)
+	trResp.Body.Close()
+	if listOut.Total != 2 || len(listOut.Tracks) != 2 {
+		t.Fatalf("expected 2 tracks matching solo artist 周杰伦 across collaborations, got total=%d", listOut.Total)
+	}
+}

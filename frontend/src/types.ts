@@ -212,6 +212,8 @@ export interface AppSettings {
   scrape_delay_ms: number;
   scrape_max_retries: number;
   auto_simplified: boolean;
+  artist_separator?: ' / ' | '/' | '; ';
+  write_multi_artists?: boolean;
   lyrics_mode: 'embedded' | 'sidecar' | 'both';
   write_lrc_trans: boolean;
   rename_template: string;
@@ -300,6 +302,26 @@ export interface ArtistDetectResponse {
   ai_model?: string;
   ai_error?: string;
   groups: ArtistMergeSuggestion[];
+}
+
+export interface MultiArtistGroup {
+  raw_artist: string;
+  normalized: string;
+  parts: string[];
+  primary_artist: string;
+  track_count: number;
+  needs_sep_fix: boolean;
+}
+
+export interface MultiArtistPreviewResponse {
+  separator: ' / ' | '/' | '; ';
+  write_multi_artists: boolean;
+  total_groups: number;
+  needs_fix_groups: number;
+  needs_fix_tracks: number;
+  already_standard_groups: number;
+  already_standard_tracks: number;
+  groups: MultiArtistGroup[];
 }
 
 export interface AIAnalysis {

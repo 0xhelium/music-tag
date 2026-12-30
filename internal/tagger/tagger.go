@@ -181,15 +181,17 @@ func LoadBlob(blobsDir, hash string) ([]byte, error) {
 }
 
 type WriteRequest struct {
-	FilePath       string
-	Tags           model.TagFields
-	UpdateFields   model.FieldAcceptance
-	CoverBytes     []byte
-	ClearCover     bool
-	LyricsMode     string // embedded | sidecar | both
-	TargetFileName string // optional new filename (same directory)
-	TargetPath     string // optional full target path (supports cross-directory archive/move)
-	StopCleanupDir string // library root dir; if set and moved cross-dir, prune empty old dirs up to this root
+	FilePath          string
+	Tags              model.TagFields
+	UpdateFields      model.FieldAcceptance
+	CoverBytes        []byte
+	ClearCover        bool
+	LyricsMode        string // embedded | sidecar | both
+	ArtistSeparator   string // optional: " / " | "/" | "; "
+	WriteMultiArtists bool   // when true, also write multi-valued ARTISTS tag for Navidrome/Jellyfin
+	TargetFileName    string // optional new filename (same directory)
+	TargetPath        string // optional full target path (supports cross-directory archive/move)
+	StopCleanupDir    string // library root dir; if set and moved cross-dir, prune empty old dirs up to this root
 }
 
 // NeedsTagOrCoverWrite reports whether WriteRequest modifies audio tags or embedded artwork.
@@ -331,6 +333,16 @@ func WriteAtomic(req WriteRequest) (finalPath string, err error) {
 
 	setOrKeep("title", taglib.Title, req.Tags.Title)
 	setOrKeep("artist", taglib.Artist, req.Tags.Artist)
+	// Write standard multi-valued ARTISTS tag alongside display ARTIST when enabled (for Navidrome/Jellyfin)
+	artistAccepted := req.UpdateFields == nil || req.UpdateFields["artist"]
+	if artistAccepted && req.WriteMultiArtists {
+		parts := SplitArtists(req.Tags.Artist)
+		if len(parts) > 1 {
+			existingTags[taglib.Artists] = parts
+		} else {
+			delete(existingTags, taglib.Artists)
+		}
+	}
 	setOrKeep("album", taglib.Album, req.Tags.Album)
 	setOrKeep("album_artist", taglib.AlbumArtist, req.Tags.AlbumArtist)
 	setOrKeep("year", taglib.Date, req.Tags.Year)
