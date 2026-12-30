@@ -2,7 +2,9 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -107,52 +109,7 @@ func ScanRoot(ctx context.Context, st *store.Store, root model.LibraryRoot, onPr
 			return nil
 		}
 
-		relDir, err := filepath.Rel(root.Path, filepath.Dir(absPath))
-		if err != nil || relDir == "." {
-			relDir = root.Name
-		} else {
-			relDir = filepath.ToSlash(filepath.Join(root.Name, relDir))
-		}
-
-		title := meta.Tags.Title
-		if title == "" {
-			title = strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
-		}
-		fnMismatch, mismatchDetail := scraper.DetectFilenameTagMismatch(d.Name(), meta.Tags.Title, meta.Tags.Artist)
-
-		tr := &model.Track{
-			RootID:      root.ID,
-			FilePath:    absPath,
-			FileName:    d.Name(),
-			DirName:     relDir,
-			FileSize:    info.Size(),
-			ModTime:     info.ModTime().Unix(),
-			Format:      meta.Format,
-			DurationMs:  meta.DurationMs,
-			BitRate:     meta.BitRate,
-			SampleRate:  meta.SampleRate,
-			BitDepth:    meta.BitDepth,
-			Title:       title,
-			Artist:      meta.Tags.Artist,
-			Album:       meta.Tags.Album,
-			AlbumArtist: meta.Tags.AlbumArtist,
-			Year:        meta.Tags.Year,
-			TrackNumber: meta.Tags.TrackNumber,
-			DiscNumber:  meta.Tags.DiscNumber,
-			Genre:       meta.Tags.Genre,
-			HasLyrics:   strings.TrimSpace(meta.Tags.Lyrics) != "",
-			Lyrics:      meta.Tags.Lyrics,
-			HasCover:    meta.HasCover,
-			CoverWidth:  meta.CoverWidth,
-			CoverHeight: meta.CoverHeight,
-			CoverBytes:  meta.CoverBytes,
-			CoverMime:   meta.CoverMime,
-			Status:           "idle",
-			StageText:        "未处理",
-			IsInbox:          true,
-			FilenameMismatch: fnMismatch,
-			MismatchDetail:   mismatchDetail,
-		}
+		tr := trackFromFile(root, absPath, info, meta)
 		if existing != nil {
 			tr.ID = existing.ID
 			tr.Status = existing.Status
@@ -189,4 +146,96 @@ func ScanRoot(ctx context.Context, st *store.Store, root model.LibraryRoot, onPr
 		"elapsed_ms", time.Since(start).Milliseconds(),
 	)
 	return res, nil
+}
+
+func trackFromFile(root model.LibraryRoot, absPath string, info os.FileInfo, meta tagger.ReadResult) *model.Track {
+	relDir, err := filepath.Rel(root.Path, filepath.Dir(absPath))
+	if err != nil || relDir == "." {
+		relDir = root.Name
+	} else {
+		relDir = filepath.ToSlash(filepath.Join(root.Name, relDir))
+	}
+
+	title := meta.Tags.Title
+	if title == "" {
+		title = strings.TrimSuffix(filepath.Base(absPath), filepath.Ext(absPath))
+	}
+	fnMismatch, mismatchDetail := scraper.DetectFilenameTagMismatch(filepath.Base(absPath), meta.Tags.Title, meta.Tags.Artist)
+
+	return &model.Track{
+		RootID:           root.ID,
+		FilePath:         absPath,
+		FileName:         filepath.Base(absPath),
+		DirName:          relDir,
+		FileSize:         info.Size(),
+		ModTime:          info.ModTime().Unix(),
+		Format:           meta.Format,
+		DurationMs:       meta.DurationMs,
+		BitRate:          meta.BitRate,
+		SampleRate:       meta.SampleRate,
+		BitDepth:         meta.BitDepth,
+		Title:            title,
+		Artist:           meta.Tags.Artist,
+		Album:            meta.Tags.Album,
+		AlbumArtist:      meta.Tags.AlbumArtist,
+		Year:             meta.Tags.Year,
+		TrackNumber:      meta.Tags.TrackNumber,
+		DiscNumber:       meta.Tags.DiscNumber,
+		Genre:            meta.Tags.Genre,
+		HasLyrics:        strings.TrimSpace(meta.Tags.Lyrics) != "",
+		Lyrics:           meta.Tags.Lyrics,
+		HasCover:         meta.HasCover,
+		CoverWidth:       meta.CoverWidth,
+		CoverHeight:      meta.CoverHeight,
+		CoverBytes:       meta.CoverBytes,
+		CoverMime:        meta.CoverMime,
+		Status:           "idle",
+		StageText:        "未处理",
+		IsInbox:          true,
+		FilenameMismatch: fnMismatch,
+		MismatchDetail:   mismatchDetail,
+	}
+}
+
+// IndexFile indexes one audio file inside a registered root without rescanning the whole library.
+func IndexFile(ctx context.Context, st *store.Store, root model.LibraryRoot, absPath string) (*model.Track, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	absPath, err := filepath.Abs(absPath)
+	if err != nil {
+		return nil, err
+	}
+	absPath = filepath.Clean(absPath)
+	ext := strings.ToLower(filepath.Ext(absPath))
+	if !SupportedExtensions[ext] {
+		return nil, fmt.Errorf("不支持的音频格式 (%s)", ext)
+	}
+	rel, err := filepath.Rel(root.Path, absPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return nil, fmt.Errorf("音频文件不在指定曲库根目录内")
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := tagger.ReadMetadata(absPath)
+	if err != nil {
+		return nil, err
+	}
+	tr := trackFromFile(root, absPath, info, meta)
+	if existing, _ := st.GetTrackByPath(absPath); existing != nil {
+		tr.ID = existing.ID
+		tr.Status = existing.Status
+		tr.StageText = existing.StageText
+		tr.IsInbox = existing.IsInbox
+	}
+	if err := st.UpsertTrack(tr); err != nil {
+		return nil, err
+	}
+	indexed, err := st.GetTrack(tr.ID)
+	if err != nil {
+		return nil, err
+	}
+	return indexed, nil
 }

@@ -214,6 +214,94 @@ CREATE TABLE IF NOT EXISTS artists (
 	exported_path TEXT NOT NULL DEFAULT '',
 	updated_at DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS download_imports (
+	id TEXT PRIMARY KEY,
+	provider_id TEXT NOT NULL,
+	source TEXT NOT NULL,
+	kind TEXT NOT NULL DEFAULT 'names',
+	raw_input TEXT NOT NULL DEFAULT '',
+	split_mode TEXT NOT NULL DEFAULT 'auto',
+	status TEXT NOT NULL DEFAULT 'resolving',
+	total INTEGER NOT NULL DEFAULT 0,
+	resolved_count INTEGER NOT NULL DEFAULT 0,
+	ambiguous_count INTEGER NOT NULL DEFAULT 0,
+	not_found_count INTEGER NOT NULL DEFAULT 0,
+	failed_count INTEGER NOT NULL DEFAULT 0,
+	error_message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS download_import_items (
+	id TEXT PRIMARY KEY,
+	import_id TEXT NOT NULL REFERENCES download_imports(id) ON DELETE CASCADE,
+	ordinal INTEGER NOT NULL,
+	keyword TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'pending',
+	candidates_json TEXT NOT NULL DEFAULT '[]',
+	selected_candidate_json TEXT NOT NULL DEFAULT '',
+	error_code TEXT NOT NULL DEFAULT '',
+	error_message TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_download_import_items_import ON download_import_items(import_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS download_jobs (
+	id TEXT PRIMARY KEY,
+	import_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'queued',
+	root_id TEXT NOT NULL,
+	template TEXT NOT NULL DEFAULT '',
+	quality TEXT NOT NULL DEFAULT '',
+	conflict_policy TEXT NOT NULL DEFAULT 'rename',
+	fetch_cover INTEGER NOT NULL DEFAULT 1,
+	fetch_lyrics INTEGER NOT NULL DEFAULT 1,
+	auto_archive INTEGER NOT NULL DEFAULT 1,
+	total INTEGER NOT NULL DEFAULT 0,
+	done_count INTEGER NOT NULL DEFAULT 0,
+	failed_count INTEGER NOT NULL DEFAULT 0,
+	skipped_count INTEGER NOT NULL DEFAULT 0,
+	review_count INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS download_items (
+	id TEXT PRIMARY KEY,
+	job_id TEXT NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE,
+	import_item_id TEXT NOT NULL DEFAULT '',
+	ordinal INTEGER NOT NULL DEFAULT 0,
+	provider_id TEXT NOT NULL,
+	source TEXT NOT NULL,
+	remote_id TEXT NOT NULL,
+	title TEXT NOT NULL DEFAULT '',
+	artists_json TEXT NOT NULL DEFAULT '[]',
+	album TEXT NOT NULL DEFAULT '',
+	pic_id TEXT NOT NULL DEFAULT '',
+	lyric_id TEXT NOT NULL DEFAULT '',
+	quality TEXT NOT NULL DEFAULT '',
+	actual_bitrate INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'queued',
+	stage TEXT NOT NULL DEFAULT '排队等待中',
+	progress INTEGER NOT NULL DEFAULT 0,
+	bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+	bytes_total INTEGER NOT NULL DEFAULT 0,
+	local_track_id TEXT NOT NULL DEFAULT '',
+	target_path TEXT NOT NULL DEFAULT '',
+	commit_batch_id TEXT NOT NULL DEFAULT '',
+	error_code TEXT NOT NULL DEFAULT '',
+	error_message TEXT NOT NULL DEFAULT '',
+	warning TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_download_items_job ON download_items(job_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_download_items_import_item ON download_items(import_item_id);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err

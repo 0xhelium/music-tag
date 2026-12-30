@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tagflow/music-tag/internal/download"
 	"github.com/tagflow/music-tag/internal/jobs"
 	"github.com/tagflow/music-tag/internal/logger"
 	"github.com/tagflow/music-tag/internal/model"
@@ -33,6 +35,7 @@ type Server struct {
 	store       *store.Store
 	engine      *scraper.Engine
 	jobs        *jobs.Manager
+	downloads   *download.Manager
 	mux         *http.ServeMux
 	authEnabled bool
 	logFile     string
@@ -40,6 +43,8 @@ type Server struct {
 	commitMu    sync.Mutex
 	commitState model.CommitState
 }
+
+var errCommitBusy = errors.New("commit or undo is already running")
 
 func (s *Server) SetLogFile(p string) {
 	s.logFile = p
@@ -88,6 +93,12 @@ func (s *Server) finishCommit() {
 }
 
 func NewServer(st *store.Store, eng *scraper.Engine, jm *jobs.Manager) *Server {
+	settings, _ := st.GetSettings()
+	provider := download.NewGDStudioProvider(scraper.NewHTTPClient(settings.HTTPProxy, 20*time.Second))
+	return newServerWithDownloads(st, eng, jm, provider)
+}
+
+func newServerWithDownloads(st *store.Store, eng *scraper.Engine, jm *jobs.Manager, provider download.Provider, opts ...download.ManagerOption) *Server {
 	s := &Server{
 		store:       st,
 		engine:      eng,
@@ -96,8 +107,19 @@ func NewServer(st *store.Store, eng *scraper.Engine, jm *jobs.Manager) *Server {
 		authEnabled: true,
 		loginLimit:  newLoginLimiter(),
 	}
+	s.downloads = download.NewManager(st, provider, jm, func(ctx context.Context, trackID string) (string, error) {
+		return s.autoArchiveTrack(ctx, trackID)
+	}, opts...)
+	s.downloads.Start()
 	s.routes()
 	return s
+}
+
+// Close stops background download workers. Call it on graceful shutdown.
+func (s *Server) Close() {
+	if s.downloads != nil {
+		s.downloads.Close()
+	}
 }
 
 func (s *Server) SetAuthEnabled(enabled bool) {
@@ -142,6 +164,21 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/duplicates", s.handleDetectDuplicates)
 	s.mux.HandleFunc("POST /api/organize/preview", s.handleOrganizePreview)
 	s.mux.HandleFunc("POST /api/organize/stage", s.handleOrganizeStage)
+
+	// Music download (name-list batch import -> queue -> inbox -> auto archive)
+	s.mux.HandleFunc("GET /api/download/providers", s.handleDownloadProviders)
+	s.mux.HandleFunc("POST /api/download/imports", s.handleCreateDownloadImport)
+	s.mux.HandleFunc("GET /api/download/imports", s.handleListDownloadImports)
+	s.mux.HandleFunc("GET /api/download/imports/{id}", s.handleGetDownloadImport)
+	s.mux.HandleFunc("POST /api/download/imports/{id}/items/{itemId}/select", s.handleSelectDownloadCandidate)
+	s.mux.HandleFunc("POST /api/download/imports/{id}/items/{itemId}/retry", s.handleRetryDownloadImportItem)
+	s.mux.HandleFunc("POST /api/download/jobs", s.handleCreateDownloadJob)
+	s.mux.HandleFunc("GET /api/download/jobs", s.handleListDownloadJobs)
+	s.mux.HandleFunc("GET /api/download/jobs/{id}", s.handleGetDownloadJob)
+	s.mux.HandleFunc("POST /api/download/jobs/{id}/pause", s.handlePauseDownloadJob)
+	s.mux.HandleFunc("POST /api/download/jobs/{id}/resume", s.handleResumeDownloadJob)
+	s.mux.HandleFunc("POST /api/download/jobs/{id}/cancel", s.handleCancelDownloadJob)
+	s.mux.HandleFunc("POST /api/download/jobs/{id}/retry-failed", s.handleRetryFailedDownloadItems)
 
 	// Jobs & Batch Review
 	s.mux.HandleFunc("POST /api/jobs/scrape", s.handleStartScrape)
@@ -1272,9 +1309,30 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "没有可提交的已暂存变更")
 		return
 	}
-	if !s.tryStartCommit("commit", len(toCommit)) {
-		writeError(w, http.StatusConflict, "已有落盘/归档迁移任务正在后台执行，请勿重复提交")
+	batch, succeeded, failures, err := s.commitStagedChanges(toCommit, fmt.Sprintf("提交 %d 首标签变更", len(toCommit)))
+	if err != nil {
+		if errors.Is(err, errCommitBusy) {
+			writeError(w, http.StatusConflict, "已有落盘/归档迁移任务正在后台执行，请勿重复提交")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"batch":     batch,
+		"succeeded": succeeded,
+		"failures":  failures,
+	})
+}
+
+// commitStagedChanges is the single atomic commit implementation shared by HTTP
+// commits and automatic download archival. It holds the same global write lock.
+func (s *Server) commitStagedChanges(toCommit []model.StagedChange, summary string) (model.CommitBatch, int, []map[string]string, error) {
+	if len(toCommit) == 0 {
+		return model.CommitBatch{}, 0, nil, fmt.Errorf("没有可提交的已暂存变更")
+	}
+	if !s.tryStartCommit("commit", len(toCommit)) {
+		return model.CommitBatch{}, 0, nil, errCommitBusy
 	}
 	defer s.finishCommit()
 
@@ -1284,10 +1342,9 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	for _, rt := range roots {
 		rootMap[rt.ID] = rt
 	}
-	batch, err := s.store.CreateCommitBatch(fmt.Sprintf("提交 %d 首标签变更", len(toCommit)), len(toCommit))
+	batch, err := s.store.CreateCommitBatch(summary, len(toCommit))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return model.CommitBatch{}, 0, nil, err
 	}
 
 	commitStart := time.Now()
@@ -1458,12 +1515,47 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 			"failures":  failures,
 		},
 	})
+	return batch, succeeded, failures, nil
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"batch":     batch,
-		"succeeded": succeeded,
-		"failures":  failures,
-	})
+// autoArchiveTrack competes for the same global commit lock as manual commits.
+func (s *Server) autoArchiveTrack(ctx context.Context, trackID string) (string, error) {
+	for {
+		sc, err := s.store.GetStagedChange(trackID)
+		if err != nil {
+			return "", err
+		}
+		if sc == nil {
+			// A user may have manually committed this downloaded track while the
+			// worker was waiting for the global commit lock. Treat that as success.
+			if tr, trErr := s.store.GetTrack(trackID); trErr == nil && tr != nil && tr.Status == "committed" && !tr.IsInbox {
+				batchID, _ := s.store.LatestCommitBatchForTrack(trackID)
+				return batchID, nil
+			}
+			return "", fmt.Errorf("下载曲目尚未进入暂存区")
+		}
+		batch, succeeded, failures, err := s.commitStagedChanges([]model.StagedChange{*sc}, "自动归档下载曲目")
+		if errors.Is(err, errCommitBusy) {
+			t := time.NewTimer(350 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return "", ctx.Err()
+			case <-t.C:
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if succeeded == 0 {
+			if len(failures) > 0 && failures[0]["error"] != "" {
+				return "", fmt.Errorf("%s", failures[0]["error"])
+			}
+			return "", fmt.Errorf("自动归档未能写入音频文件")
+		}
+		return batch.ID, nil
+	}
 }
 
 func (s *Server) handleListCommits(w http.ResponseWriter, r *http.Request) {

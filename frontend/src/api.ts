@@ -8,6 +8,9 @@ import type {
   AuthUser,
   BatchJob,
   CommitBatch,
+  DownloadImport,
+  DownloadJob,
+  DownloadProviderDescriptor,
   DuplicatesResponse,
   FieldAcceptance,
   LibraryRoot,
@@ -310,6 +313,55 @@ export const api = {
     }
     return data as Track;
   },
+
+  downloadProviders: () =>
+    request<{ providers: DownloadProviderDescriptor[] }>('/api/download/providers'),
+  createDownloadImport: (payload: { source: string; text: string; split_mode?: 'auto' | 'lines'; provider_id?: string }) =>
+    request<DownloadImport>('/api/download/imports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listDownloadImports: (limit = 20) =>
+    request<{ imports: DownloadImport[] }>(`/api/download/imports?limit=${limit}`),
+  getDownloadImport: (id: string) =>
+    request<DownloadImport>(`/api/download/imports/${encodeURIComponent(id)}`),
+  selectDownloadCandidate: (importId: string, itemId: string, candidateIndex: number) =>
+    request<DownloadImport>(
+      `/api/download/imports/${encodeURIComponent(importId)}/items/${encodeURIComponent(itemId)}/select`,
+      { method: 'POST', body: JSON.stringify({ candidate_index: candidateIndex }) }
+    ),
+  retryDownloadImportItem: (importId: string, itemId: string, keyword?: string) =>
+    request<DownloadImport>(
+      `/api/download/imports/${encodeURIComponent(importId)}/items/${encodeURIComponent(itemId)}/retry`,
+      { method: 'POST', body: JSON.stringify(keyword ? { keyword } : {}) }
+    ),
+  createDownloadJob: (payload: {
+    import_id: string;
+    item_ids: string[];
+    root_id: string;
+    template: string;
+    quality: string;
+    conflict_policy: 'skip' | 'rename';
+    fetch_cover: boolean;
+    fetch_lyrics: boolean;
+    auto_archive: boolean;
+  }) =>
+    request<DownloadJob>('/api/download/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listDownloadJobs: (limit = 20) =>
+    request<{ jobs: DownloadJob[] }>(`/api/download/jobs?limit=${limit}`),
+  getDownloadJob: (id: string) =>
+    request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}`),
+  pauseDownloadJob: (id: string) =>
+    request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
+  resumeDownloadJob: (id: string) =>
+    request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  cancelDownloadJob: (id: string) =>
+    request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  retryFailedDownloadItems: (id: string) =>
+    request<DownloadJob>(`/api/download/jobs/${encodeURIComponent(id)}/retry-failed`, { method: 'POST' }),
 
   uploadAudio: (
     files: File[],

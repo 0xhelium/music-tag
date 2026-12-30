@@ -397,3 +397,128 @@ export interface AuthStatus {
   user?: AuthUser | null;
 }
 
+export interface DownloadRateRule {
+  window_seconds: number;
+  limit: number;
+}
+
+export interface DownloadSourceOption {
+  key: string;
+  name: string;
+}
+
+export interface DownloadQualityOption {
+  id: string;
+  label: string;
+  bitrate_kbps: number;
+  lossless?: boolean;
+}
+
+export interface DownloadProviderDescriptor {
+  id: string;
+  name: string;
+  version: string;
+  default_quality: string;
+  sources: DownloadSourceOption[];
+  qualities: DownloadQualityOption[];
+  rate_rules: DownloadRateRule[];
+  capabilities: string[];
+}
+
+export interface DownloadCandidate {
+  provider_id?: string;
+  source: string;
+  remote_id: string;
+  title: string;
+  artists: string[];
+  album: string;
+  pic_id?: string;
+  lyric_id?: string;
+  score?: number;
+  note?: string;
+}
+
+export interface DownloadImportItem {
+  id: string;
+  import_id: string;
+  ordinal: number;
+  keyword: string;
+  status: 'pending' | 'resolving' | 'resolved' | 'ambiguous' | 'not_found' | 'failed';
+  candidates: DownloadCandidate[];
+  selected_candidate?: DownloadCandidate | null;
+  error_code?: string;
+  error_message?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DownloadImport {
+  id: string;
+  provider_id: string;
+  source: string;
+  kind: string;
+  raw_input?: string;
+  split_mode: 'auto' | 'lines';
+  status: 'resolving' | 'ready' | 'failed';
+  total: number;
+  resolved_count: number;
+  ambiguous_count: number;
+  not_found_count: number;
+  failed_count: number;
+  error_message?: string;
+  items?: DownloadImportItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DownloadJobItem {
+  id: string;
+  job_id: string;
+  import_item_id?: string;
+  provider_id: string;
+  source: string;
+  remote_id: string;
+  title: string;
+  artists: string[];
+  album: string;
+  pic_id?: string;
+  lyric_id?: string;
+  quality: string;
+  actual_bitrate?: number;
+  status: 'queued' | 'running' | 'done' | 'needs_review' | 'failed' | 'skipped' | 'cancelled';
+  stage: string;
+  progress: number;
+  bytes_downloaded: number;
+  bytes_total: number;
+  local_track_id?: string;
+  target_path?: string;
+  commit_batch_id?: string;
+  error_code?: string;
+  error_message?: string;
+  warning?: string;
+  ordinal: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DownloadJob {
+  id: string;
+  import_id?: string;
+  title: string;
+  status: 'queued' | 'running' | 'paused' | 'completed' | 'cancelled';
+  root_id: string;
+  template: string;
+  quality: string;
+  conflict_policy: 'skip' | 'rename';
+  fetch_cover: boolean;
+  fetch_lyrics: boolean;
+  auto_archive: boolean;
+  total: number;
+  done_count: number;
+  failed_count: number;
+  skipped_count: number;
+  review_count: number;
+  items?: DownloadJobItem[];
+  created_at: string;
+  updated_at: string;
+}

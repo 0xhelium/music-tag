@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   CopyCheck,
   Disc3,
+  Download,
   Edit3,
   FolderOpen,
   FolderSync,
@@ -38,6 +39,7 @@ import { ArtistMergeModal } from './components/ArtistMergeModal';
 import { AuthGate } from './components/AuthGate';
 import { BrowseSidebar } from './components/BrowseSidebar';
 import { DuplicatesModal } from './components/DuplicatesModal';
+import { DownloadPage } from './components/DownloadPage';
 import { LiveTaskBar } from './components/LiveTaskBar';
 import { AccountModal, BatchEditModal, DeleteTracksModal, LibraryModal, LogViewerModal, ScrapeConfirmModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
 import { OrganizeModal } from './components/OrganizeModal';
@@ -73,6 +75,23 @@ const EMPTY_STATS: LibraryStats = {
 
 export function App() {
   const theme = useTheme();
+  const [page, setPage] = useState<'library' | 'download'>(() =>
+    window.location.pathname.startsWith('/download') ? 'download' : 'library'
+  );
+  const navigate = useCallback((target: 'library' | 'download') => {
+    const path = target === 'download' ? '/download' : '/';
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setPage(target);
+  }, []);
+  useEffect(() => {
+    const onPopState = () => {
+      setPage(window.location.pathname.startsWith('/download') ? 'download' : 'library');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [totalTracks, setTotalTracks] = useState(0);
@@ -420,6 +439,7 @@ export function App() {
   // Keyboard shortcuts: J/K or ArrowDown/ArrowUp navigate tracks, Space toggles preview, / focuses search
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (page !== 'library') return;
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&
@@ -453,7 +473,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tracks, activeTrackId]);
+  }, [tracks, activeTrackId, page]);
 
   const rowVirtualizer = useVirtualizer({
     count: tracks.length,
@@ -650,6 +670,19 @@ export function App() {
     );
   }
 
+  if (page === 'download') {
+    return (
+      <DownloadPage
+        onBack={() => {
+          if (window.location.pathname !== '/') {
+            window.history.replaceState({}, '', '/');
+          }
+          setPage('library');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
       {/* Top Workbench Header */}
@@ -789,6 +822,15 @@ export function App() {
               title="上传本地音频文件到曲库"
             >
               <Upload className="w-3.5 h-3.5 text-indigo-400" /> 上传
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('download')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-zinc-800 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
+              title="批量下载音乐并按规则自动归档"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400" /> 下载
             </button>
 
             <button
@@ -1657,6 +1699,16 @@ export function App() {
             className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5 text-indigo-400" /> 上传音乐
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowMobileActions(false);
+              navigate('download');
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 text-zinc-200 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" /> 音乐下载
           </button>
           <button
             type="button"

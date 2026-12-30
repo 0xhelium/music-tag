@@ -20,6 +20,8 @@
 - `batch_jobs` & `job_items`：持久化刮削批次与单曲子任务表（含 `source_traces` 轨迹与多版本候选 `candidates_json`，刷新页面进度不丢）
 - `commit_batches` & `undo_logs`：每次落盘的批次账本与修改前快照（原路径、新路径、原标签 JSON、原封面 SHA-256 Blob）
 - `artists`：歌手头像缓存与导出路径记录
+- `download_imports` & `download_import_items`：歌名解析批次、候选与用户选定结果（持久化，刷新不丢）
+- `download_jobs` & `download_items`：下载队列、下载/校验/收件箱/归档进度、Provider 引用与本地曲目关联
 - `users` & `sessions`：管理员密码哈希（PBKDF2-SHA256）与持久化会话表
 
 ---
@@ -54,3 +56,12 @@
 - `POST /api/tracks/{id}/fetch-url` — 粘贴链接定向抓取逃生舱
 - `POST /api/ai/test` / `POST /api/tracks/{id}/ai-analyze` — OpenAI 兼容 AI 测试与冲突研判
 - `GET /api/artist?name=` / `GET /api/artist/avatar?name=` / `POST /api/artist/scrape?name=` / `POST /api/artist/avatar?name=` / `POST /api/artist/export?name=` / `POST /api/artists/batch-scrape`
+
+### 歌名批量下载
+- `GET /api/download/providers` — Provider 能力、音源、音质选项与限流声明
+- `POST /api/download/imports` / `GET /api/download/imports` / `GET /api/download/imports/{id}` — 创建和查看歌名解析批次
+- `POST /api/download/imports/{id}/items/{itemId}/select` — 确认/更换候选曲目
+- `POST /api/download/imports/{id}/items/{itemId}/retry` — 修改关键字并重新搜索单条
+- `POST /api/download/jobs` / `GET /api/download/jobs` / `GET /api/download/jobs/{id}` — 创建和查看下载任务
+- `POST /api/download/jobs/{id}/pause|resume|cancel|retry-failed` — 暂停、继续、取消与失败重试
+- 下载页位于独立路由 `/download`；当前仅支持歌名列表批量解析，不含外部歌单解析

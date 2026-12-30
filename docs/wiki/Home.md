@@ -25,11 +25,15 @@
    - 歌手头像多源刮取、本地上传与批量补全
    - 自动识别歌手目录并导出 `artist.jpg` / `folder.jpg`
    - Navidrome / Subsonic 自动增量扫描联动
-5. **[系统架构与 API 参考](API-and-Architecture)**
+5. **[歌名批量下载与自动归档](Music-Downloads)**
+   - 歌名列表拆分与候选确认、后台限流队列
+   - 收件箱 → 自动暂存 → 自动归档与撤销
+   - Provider 契约与扩展新下载接口
+6. **[系统架构与 API 参考](API-and-Architecture)**
    - 目录结构与纯 Go 零 CGO 技术选型
    - SQLite WAL + FTS5 核心数据表
    - REST API 与 SSE 事件协议一览
-6. **[常见问题与排查](FAQ-and-Troubleshooting)**
+7. **[常见问题与排查](FAQ-and-Troubleshooting)**
    - 网页实时系统日志与 `tagflow.log` 日志轮转
    - 常见错误码（`RATE_LIMIT` / `IO_PERMISSION` / `AMBIGUOUS`）处理
    - 忘记管理员密码如何重置

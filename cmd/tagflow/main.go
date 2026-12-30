@@ -92,6 +92,7 @@ func main() {
 	}
 
 	srv := api.NewServer(st, eng, jm)
+	defer srv.Close()
 	srv.SetAuthEnabled(!*noAuth)
 	srv.SetLogFile(logFile)
 	httpServer := &http.Server{
