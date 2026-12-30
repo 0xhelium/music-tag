@@ -35,6 +35,7 @@ type ScanResult struct {
 	RootPath string   `json:"root_path"`
 	Scanned  int      `json:"scanned"`
 	Added    int      `json:"added"`
+	AddedIDs []string `json:"added_ids,omitempty"`
 	Updated  int      `json:"updated"`
 	Skipped  int      `json:"skipped"`
 	Removed  int      `json:"removed"`
@@ -122,6 +123,8 @@ func ScanRoot(ctx context.Context, st *store.Store, root model.LibraryRoot, onPr
 
 		if err := st.UpsertTrack(tr); err != nil {
 			res.Errors = append(res.Errors, d.Name()+": save index: "+err.Error())
+		} else if existing == nil && tr.ID != "" {
+			res.AddedIDs = append(res.AddedIDs, tr.ID)
 		}
 		return nil
 	})

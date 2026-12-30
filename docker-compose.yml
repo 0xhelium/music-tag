@@ -14,6 +14,7 @@ services:
       - TAGFLOW_ADDR=:8787
       - TAGFLOW_DATA_DIR=/data
       - TAGFLOW_MUSIC_DIRS=/music
+      - TAGFLOW_DOWNLOAD_DIR=/downloads
       - TAGFLOW_LOG_LEVEL=info
       # 可选：首次启动预置管理员账号（不填则在网页首次访问时创建）
       # - TAGFLOW_AUTH_USER=admin
@@ -24,5 +25,7 @@ services:
     volumes:
       # 持久化 SQLite 索引、任务记录与撤销快照 (Undo Blobs)
       - ./data:/data
+      # 独立下载工作目录：下载中、待归档文件都写入这里，不写入 /music
+      - ./downloads:/downloads
       # 挂载你的音乐目录（按实际 NAS 路径修改）
       - /path/to/your/music:/music

@@ -212,6 +212,9 @@ export interface AppSettings {
   scrape_delay_ms: number;
   scrape_max_retries: number;
   auto_simplified: boolean;
+  auto_scrape_on_import?: boolean;
+  auto_scrape_on_download?: boolean;
+  auto_scan_interval_min?: number;
   artist_separator?: ' / ' | '/' | '; ';
   write_multi_artists?: boolean;
   lyrics_mode: 'embedded' | 'sidecar' | 'both';
@@ -323,6 +326,22 @@ export interface MultiArtistPreviewResponse {
   already_standard_groups: number;
   already_standard_tracks: number;
   groups: MultiArtistGroup[];
+}
+
+export interface EmptyDirCandidate {
+  root_id: string;
+  root_name: string;
+  path: string;
+  rel_path: string;
+  depth: number;
+  reason: string;
+  leftover_files?: string[];
+}
+
+export interface EmptyDirsPreviewResponse {
+  include_non_audio: boolean;
+  total: number;
+  dirs: EmptyDirCandidate[];
 }
 
 export interface AIAnalysis {

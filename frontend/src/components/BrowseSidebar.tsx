@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   FolderTree,
+  FolderX,
   Image,
   ImageOff,
   Inbox,
@@ -121,6 +122,7 @@ interface Props {
   onSelectArtist: (artist: string) => void;
   onBatchScrapeArtists?: () => void;
   onOpenArtistMerge?: () => void;
+  onOpenEmptyDirs?: () => void;
   mobileVisible?: boolean;
 }
 
@@ -139,6 +141,7 @@ export function BrowseSidebar({
   onSelectArtist,
   onBatchScrapeArtists,
   onOpenArtistMerge,
+  onOpenEmptyDirs,
   mobileVisible = false,
 }: Props) {
   const [filterText, setFilterText] = useState('');
@@ -384,6 +387,16 @@ export function BrowseSidebar({
                       <ChevronsDownUp className="w-3 h-3" /> 折叠
                     </button>
                   </>
+                )}
+                {onOpenEmptyDirs && (
+                  <button
+                    type="button"
+                    onClick={onOpenEmptyDirs}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 cursor-pointer"
+                    title="扫描并安全清理曲库中的空子目录"
+                  >
+                    <FolderX className="w-2.5 h-2.5" /> 清空目录
+                  </button>
                 )}
                 {activeDirPrefix && (
                   <button

@@ -271,8 +271,11 @@ type AppSettings struct {
 	ScrapeConcurrency   int      `json:"scrape_concurrency"` // default 2 (1..8)
 	ScrapeDelayMs       int      `json:"scrape_delay_ms"`    // default 600ms per-source pacing
 	ScrapeMaxRetries    int      `json:"scrape_max_retries"` // default 3 (0..6) on rate-limit/5xx
-	AutoSimplified      bool     `json:"auto_simplified"`    // convert Traditional Chinese to Simplified Chinese
-	ArtistSeparator     string   `json:"artist_separator"`   // unified multi-artist display separator: " / " | "/" | "; "
+	AutoSimplified       bool     `json:"auto_simplified"`       // convert Traditional Chinese to Simplified Chinese
+	AutoScrapeOnImport   bool     `json:"auto_scrape_on_import"` // auto-queue newly scanned/uploaded tracks for scraping
+	AutoScrapeOnDownload bool     `json:"auto_scrape_on_download"` // auto-queue archived download tracks for multi-source metadata enrichment
+	AutoScanIntervalMin  int      `json:"auto_scan_interval_min"` // periodic incremental scan interval in minutes (0 = disabled)
+	ArtistSeparator      string   `json:"artist_separator"`      // unified multi-artist display separator: " / " | "/" | "; "
 	WriteMultiArtists   bool     `json:"write_multi_artists"` // also write standard multi-valued ARTISTS tag (for Navidrome/Jellyfin)
 	LyricsMode          string   `json:"lyrics_mode"`        // embedded | sidecar | both
 	WriteLrcTrans       bool     `json:"write_lrc_trans"`    // merge translated lyrics
@@ -300,8 +303,11 @@ func DefaultSettings() AppSettings {
 		ScrapeConcurrency: 4,
 		ScrapeDelayMs:     300,
 		ScrapeMaxRetries:  2,
-		AutoSimplified:    true,
-		ArtistSeparator:   " / ",
+		AutoSimplified:       true,
+		AutoScrapeOnImport:   false,
+		AutoScrapeOnDownload: false,
+		AutoScanIntervalMin:  0,
+		ArtistSeparator:      " / ",
 		WriteMultiArtists: true,
 		LyricsMode:        "embedded",
 		WriteLrcTrans:     true,

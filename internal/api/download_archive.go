@@ -177,5 +177,8 @@ func (s *Server) archiveDownloadFile(ctx context.Context, req download.ArchiveRe
 			"failures":  []any{},
 		},
 	})
+	if settings.AutoScrapeOnDownload {
+		go s.MaybeAutoScrapeAdded("下载归档自动刮削", []string{track.ID}, true)
+	}
 	return download.ArchiveResult{TrackID: track.ID, TargetPath: finalPath, BatchID: batch.ID}, nil
 }

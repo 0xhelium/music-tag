@@ -364,6 +364,11 @@ func (s *Store) GetSettings() (model.AppSettings, error) {
 	if def.ArtistSeparator != " / " && def.ArtistSeparator != "/" && def.ArtistSeparator != "; " {
 		def.ArtistSeparator = " / "
 	}
+	if def.AutoScanIntervalMin < 0 {
+		def.AutoScanIntervalMin = 0
+	} else if def.AutoScanIntervalMin > 1440 {
+		def.AutoScanIntervalMin = 1440
+	}
 	return def, nil
 }
 

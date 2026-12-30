@@ -75,7 +75,7 @@ TagFlow **不预装任何 Provider**。全新安装后下载页会引导你先�
 
 ## 六、扩展新的下载接口
 
-Provider 是独立进程，通过回环 HTTP 协议 `tagflow-provider-v1` 与核心宿主通信，协议、清单格式和宿主生命周期约定见 [`providers/gdstudio/README.md`](../../providers/gdstudio/README.md)。核心只保留 Provider 宿主、安装包管理、下载队列、名称匹配、校验、归档和回滚，不包含任何上游接口参数、响应解析或凭据。
+Provider 是独立进程，通过回环 HTTP 协议 `tagflow-provider-v1` 与核心宿主通信，通用协议、清单和宿主生命周期约定见 [Provider 技术接入规范](Provider-Integration)；官方 `gdstudio` 是实现示例，其源码和打包方式见 [`providers/gdstudio/README.md`](../../providers/gdstudio/README.md)。核心只保留 Provider 宿主、安装包管理、下载队列、名称匹配、校验、归档和回滚，不包含任何上游接口参数、响应解析或凭据。
 
 接入一个接口格式完全不同的 Provider 时：新建独立程序实现协议 → 按平台打包并写入清单和可执行文件哈希 → 在下载源管理页上传安装 → 创建实例并配置。核心无需发版。
 

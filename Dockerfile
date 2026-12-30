@@ -30,11 +30,12 @@ RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh && chmod +x /usr/local/
 ENV TAGFLOW_ADDR=":8787" \
     TAGFLOW_DATA_DIR="/data" \
     TAGFLOW_MUSIC_DIRS="/music" \
+    TAGFLOW_DOWNLOAD_DIR="/downloads" \
     PUID="1000" \
     PGID="1000" \
     TZ="Asia/Shanghai"
 
-VOLUME ["/data", "/music"]
+VOLUME ["/data", "/music", "/downloads"]
 EXPOSE 8787
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

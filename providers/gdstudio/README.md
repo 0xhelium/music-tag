@@ -2,6 +2,8 @@
 
 这是 TagFlow 的首个独立下载 Provider。它通过 GD Studio 音乐接口提供网易云音乐、JOOX、哔哩哔哩三个音源的搜索、音频流、歌词和封面能力。
 
+> 通用的 Provider 协议、清单字段、进程约定、错误模型和打包限制请见 [`docs/wiki/Provider-Integration.md`](../../docs/wiki/Provider-Integration.md)。本文档主要说明 `gdstudio` 这个具体实现如何使用和构建。
+
 本目录是一个**独立 Go 模块**，不依赖 TagFlow 的 `internal/` 代码，也不会被编译进 TagFlow 主程序。其他项目可以按照这里的协议说明和 `manifest.template.json` 自行实现客户端，或直接复用/改造本 Provider。
 
 ## 1. 目录结构

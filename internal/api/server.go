@@ -44,6 +44,9 @@ type Server struct {
 	loginLimit      *loginLimiter
 	commitMu        sync.Mutex
 	commitState     model.CommitState
+	autoScanMu      sync.Mutex
+	autoScanWake    chan struct{}
+	autoScanCancel  context.CancelFunc
 }
 
 var errCommitBusy = errors.New("commit or undo is already running")
@@ -100,6 +103,7 @@ func NewServer(st *store.Store, eng *scraper.Engine, jm *jobs.Manager) *Server {
 }
 
 func newServerWithGateway(st *store.Store, eng *scraper.Engine, jm *jobs.Manager, gateway download.Gateway, host *download.Host) *Server {
+	autoCtx, autoCancel := context.WithCancel(context.Background())
 	s := &Server{
 		store:           st,
 		engine:          eng,
@@ -109,17 +113,23 @@ func newServerWithGateway(st *store.Store, eng *scraper.Engine, jm *jobs.Manager
 		mux:             http.NewServeMux(),
 		authEnabled:     true,
 		loginLimit:      newLoginLimiter(),
+		autoScanWake:    make(chan struct{}, 1),
+		autoScanCancel:  autoCancel,
 	}
 	s.downloads = download.NewManager(st, gateway, jm, func(ctx context.Context, req download.ArchiveRequest) (download.ArchiveResult, error) {
 		return s.archiveDownloadFile(ctx, req)
 	})
 	s.downloads.Start()
+	s.startAutoScanLoop(autoCtx)
 	s.routes()
 	return s
 }
 
-// Close stops background download workers. Call it on graceful shutdown.
+// Close stops background download workers and periodic scan loop. Call it on graceful shutdown.
 func (s *Server) Close() {
+	if s.autoScanCancel != nil {
+		s.autoScanCancel()
+	}
 	if s.downloads != nil {
 		s.downloads.Close()
 	}
@@ -151,6 +161,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/roots", s.handleAddRoot)
 	s.mux.HandleFunc("DELETE /api/roots/{id}", s.handleDeleteRoot)
 	s.mux.HandleFunc("POST /api/roots/scan", s.handleScanRoots)
+	s.mux.HandleFunc("GET /api/roots/empty-dirs", s.handlePreviewEmptyDirs)
+	s.mux.HandleFunc("POST /api/roots/empty-dirs/clean", s.handleCleanEmptyDirs)
 
 	// Tracks, media & staging
 	s.mux.HandleFunc("GET /api/facets", s.handleGetFacets)
@@ -424,6 +436,9 @@ func (s *Server) handleAddRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.jobs.Publish(model.SSEEvent{Type: "scan_update", Payload: map[string]any{"done": true, "result": res}})
+	if len(res.AddedIDs) > 0 {
+		s.MaybeAutoScrapeAdded("新目录入库自动刮削", res.AddedIDs, false)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"root": root, "scan": res})
 }
 
@@ -449,6 +464,7 @@ func (s *Server) handleScanRoots(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var results []scanner.ScanResult
+	var allAddedIDs []string
 	for _, root := range roots {
 		if body.RootID != "" && root.ID != body.RootID {
 			continue
@@ -457,9 +473,15 @@ func (s *Server) handleScanRoots(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			res.Errors = append(res.Errors, err.Error())
 		}
+		if len(res.AddedIDs) > 0 {
+			allAddedIDs = append(allAddedIDs, res.AddedIDs...)
+		}
 		results = append(results, res)
 	}
 	s.jobs.Publish(model.SSEEvent{Type: "scan_update", Payload: map[string]any{"done": true, "results": results}})
+	if len(allAddedIDs) > 0 {
+		s.MaybeAutoScrapeAdded("增量扫描自动刮削", allAddedIDs, false)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
@@ -863,6 +885,9 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 			Type:    "scan_update",
 			Payload: map[string]any{"done": true, "uploaded": len(uploaded), "result": scanRes},
 		})
+		if len(scanRes.AddedIDs) > 0 {
+			s.MaybeAutoScrapeAdded("上传新歌自动刮削", scanRes.AddedIDs, false)
+		}
 	}
 
 	logger.Module("upload").Info("音频上传处理完成",
@@ -1723,6 +1748,11 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		cfg.ScrapeMaxRetries = 6
 	}
 	cfg.ArtistSeparator = tagger.NormalizeArtistSeparator(cfg.ArtistSeparator)
+	if cfg.AutoScanIntervalMin < 0 {
+		cfg.AutoScanIntervalMin = 0
+	} else if cfg.AutoScanIntervalMin > 1440 {
+		cfg.AutoScanIntervalMin = 1440
+	}
 	if strings.TrimSpace(cfg.DownloadDir) != "" {
 		normDir, dirErr := download.NormalizeDownloadDir(s.store, cfg.DownloadDir)
 		if dirErr != nil {
@@ -1736,11 +1766,15 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.engine.ApplySettings(cfg)
+	s.notifyAutoScanWake()
 	logger.Module("settings").Info("已保存刮削与系统设置",
 		"concurrency", cfg.ScrapeConcurrency,
 		"delay_ms", cfg.ScrapeDelayMs,
 		"max_retries", cfg.ScrapeMaxRetries,
 		"auto_stage_thresh", cfg.AutoStageThresh,
+		"auto_scrape_import", cfg.AutoScrapeOnImport,
+		"auto_scrape_download", cfg.AutoScrapeOnDownload,
+		"auto_scan_interval_min", cfg.AutoScanIntervalMin,
 	)
 	writeJSON(w, http.StatusOK, cfg)
 }

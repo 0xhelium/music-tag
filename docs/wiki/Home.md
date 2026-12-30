@@ -29,11 +29,15 @@
    - 歌名列表拆分与候选确认、后台限流队列
    - 独立下载挂载目录、手动/自动归档与撤销
    - 上传可执行 Provider 包、独立进程协议与实例配置
-6. **[系统架构与 API 参考](API-and-Architecture)**
+6. **[Provider 技术接入规范](Provider-Integration)**
+   - Provider 包清单、独立进程生命周期与运行环境
+   - `tagflow-provider-v1` 搜索、音频流、歌词、封面接口
+   - 配置字段、错误模型、打包限制与验收清单
+7. **[系统架构与 API 参考](API-and-Architecture)**
    - 目录结构与纯 Go 零 CGO 技术选型
    - SQLite WAL + FTS5 核心数据表
    - REST API 与 SSE 事件协议一览
-7. **[常见问题与排查](FAQ-and-Troubleshooting)**
+8. **[常见问题与排查](FAQ-and-Troubleshooting)**
    - 网页实时系统日志与 `tagflow.log` 日志轮转
    - 常见错误码（`RATE_LIMIT` / `IO_PERMISSION` / `AMBIGUOUS`）处理
    - 忘记管理员密码如何重置

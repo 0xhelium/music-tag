@@ -40,6 +40,7 @@ import { AuthGate } from './components/AuthGate';
 import { BrowseSidebar } from './components/BrowseSidebar';
 import { DuplicatesModal } from './components/DuplicatesModal';
 import { DownloadPage } from './components/DownloadPage';
+import { EmptyDirsModal } from './components/EmptyDirsModal';
 import { LiveTaskBar } from './components/LiveTaskBar';
 import { AccountModal, BatchEditModal, DeleteTracksModal, LibraryModal, LogViewerModal, ScrapeConfirmModal, SettingsModal, UndoHistoryModal, UploadModal } from './components/Modals';
 import { OrganizeModal } from './components/OrganizeModal';
@@ -125,6 +126,7 @@ export function App() {
   const [showOrganize, setShowOrganize] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [showArtistMerge, setShowArtistMerge] = useState(false);
+  const [showEmptyDirs, setShowEmptyDirs] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<Track[] | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showUndo, setShowUndo] = useState(false);
@@ -1101,6 +1103,7 @@ export function App() {
             }
           }}
           onOpenArtistMerge={() => setShowArtistMerge(true)}
+          onOpenEmptyDirs={() => setShowEmptyDirs(true)}
         />
 
         {/* Center Column: Filter Tabs + Virtualized Track Table */}
@@ -1491,6 +1494,14 @@ export function App() {
         open={showLibrary}
         onClose={() => setShowLibrary(false)}
         onChanged={fetchTracks}
+        onOpenEmptyDirs={() => setShowEmptyDirs(true)}
+        onNotify={notify}
+      />
+      <EmptyDirsModal
+        open={showEmptyDirs}
+        commitBusy={isCommitBusy}
+        onClose={() => setShowEmptyDirs(false)}
+        onCleaned={fetchTracks}
         onNotify={notify}
       />
       <UploadModal

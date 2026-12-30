@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, ExternalLink, FolderPlus, History, KeyRound, LogOut, Monitor, Moon, Music, RefreshCw, Sparkles, Sun, Terminal, Trash2, Undo2, Upload, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, ExternalLink, FolderPlus, FolderX, History, KeyRound, LogOut, Monitor, Moon, Music, RefreshCw, Sparkles, Sun, Terminal, Trash2, Undo2, Upload, X } from 'lucide-react';
 import { api, formatBytes } from '../api';
 import type { ThemeMode } from '../theme';
 import type { AppSettings, CommitBatch, LibraryRoot, SystemCapabilities, Track } from '../types';
@@ -35,11 +35,13 @@ export function LibraryModal({
   open,
   onClose,
   onChanged,
+  onOpenEmptyDirs,
   onNotify,
 }: {
   open: boolean;
   onClose: () => void;
   onChanged: () => void;
+  onOpenEmptyDirs?: () => void;
   onNotify: (m: string, lvl?: 'info' | 'success' | 'error') => void;
 }) {
   const ref = useModalDialog(open, onClose);
@@ -148,7 +150,21 @@ export function LibraryModal({
         </form>
 
         <div className="space-y-2">
-          <div className="text-xs font-medium text-zinc-300">已挂载目录 ({roots.length})</div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-zinc-300">已挂载目录 ({roots.length})</div>
+            {onOpenEmptyDirs && roots.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenEmptyDirs();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-[11px] text-amber-300 cursor-pointer"
+              >
+                <FolderX className="w-3.5 h-3.5" /> 清理空目录
+              </button>
+            )}
+          </div>
           {roots.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-700 p-5 text-center space-y-3">
               <p className="text-xs text-zinc-400">尚未添加音乐目录。想先体验完整刮削/Diff/回滚链路？</p>
@@ -891,6 +907,63 @@ export function SettingsModal({
             <p className="text-[11px] text-zinc-500 leading-relaxed">
               引擎已启用<span className="text-zinc-300">多源分批并发 + 封面内存缓存 + 慢源自动熔断</span>（单源连续超时 3 次将自动冷却 2 分钟跳过）。推荐并发 <span className="text-zinc-300">3~5</span>、间隔 <span className="text-zinc-300">200~400ms</span>；若直连海外源较慢，可点上方「极速华语」预设。
             </p>
+          </div>
+
+          <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950/50 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">新入库自动刮削与定时扫描</span>
+              <span className="text-[10px] text-zinc-500">仅自动写入暂存区 / 待审核，绝不未经确认直接改盘</span>
+            </div>
+            <div className="space-y-2">
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.auto_scrape_on_import ?? false}
+                  onChange={(e) => setCfg({ ...cfg, auto_scrape_on_import: e.target.checked })}
+                  className="accent-indigo-500 mt-0.5 shrink-0"
+                />
+                <span className="text-zinc-200 leading-snug">
+                  扫描目录 / 网页上传发现新歌时自动刮削
+                  <span className="block text-[10px] text-zinc-500">
+                    仅针对本次新增入库的曲目自动加入后台刮削队列，不会重复刮削老曲目
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.auto_scrape_on_download ?? false}
+                  onChange={(e) => setCfg({ ...cfg, auto_scrape_on_download: e.target.checked })}
+                  className="accent-indigo-500 mt-0.5 shrink-0"
+                />
+                <span className="text-zinc-200 leading-snug">
+                  下载页归档完成后自动多源补全刮削
+                  <span className="block text-[10px] text-zinc-500">
+                    下载归档入库后自动补充年份、音轨号、流派、高清封面及歌词并放入暂存区
+                  </span>
+                </span>
+              </label>
+
+              <label className="block space-y-1 pt-1">
+                <span className="text-zinc-400">定时后台增量扫描曲库目录</span>
+                <select
+                  value={cfg.auto_scan_interval_min ?? 0}
+                  onChange={(e) => setCfg({ ...cfg, auto_scan_interval_min: Number(e.target.value) || 0 })}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+                >
+                  <option value={0}>关闭（仅手动点击扫描或启动时扫描）</option>
+                  <option value={5}>每 5 分钟自动增量扫描</option>
+                  <option value={15}>每 15 分钟自动增量扫描</option>
+                  <option value={30}>每 30 分钟自动增量扫描</option>
+                  <option value={60}>每 1 小时自动增量扫描</option>
+                  <option value={120}>每 2 小时自动增量扫描</option>
+                </select>
+                <span className="block text-[10px] text-zinc-500">
+                  增量扫描会自动跳过未变动文件；配合上方「发现新歌时自动刮削」，往音乐目录拷贝新歌即可自动入库并刮好等待提交。
+                </span>
+              </label>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 items-center">

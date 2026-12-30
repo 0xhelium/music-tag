@@ -18,6 +18,7 @@ import (
 	"github.com/tagflow/music-tag/internal/config"
 	"github.com/tagflow/music-tag/internal/jobs"
 	"github.com/tagflow/music-tag/internal/logger"
+	"github.com/tagflow/music-tag/internal/model"
 	"github.com/tagflow/music-tag/internal/scanner"
 	"github.com/tagflow/music-tag/internal/scraper"
 	"github.com/tagflow/music-tag/internal/store"
@@ -77,6 +78,11 @@ func main() {
 		}
 	}()
 
+	srv := api.NewServer(st, eng, jm)
+	defer srv.Close()
+	srv.SetAuthEnabled(!*noAuth)
+	srv.SetLogFile(logFile)
+
 	// Auto-register CLI/env music directories
 	startupDirs := append([]string(nil), cfg.MusicDirs...)
 	if strings.TrimSpace(*musicDir) != "" {
@@ -86,22 +92,20 @@ func main() {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			root, err := st.AddRoot(dir, "")
 			if err == nil {
-				go func(rPath, rID string, rt struct{ id, path, name string }) {
-					res, err := scanner.ScanRoot(context.Background(), st, root, nil)
+				go func(rPath string, rt model.LibraryRoot) {
+					res, err := scanner.ScanRoot(context.Background(), st, rt, nil)
 					if err != nil {
 						log.Printf("startup scan %s error: %v", rPath, err)
 					} else {
 						log.Printf("startup scan %s done: scanned=%d added=%d updated=%d skipped=%d", rPath, res.Scanned, res.Added, res.Updated, res.Skipped)
+						if len(res.AddedIDs) > 0 {
+							srv.MaybeAutoScrapeAdded("启动扫描自动刮削", res.AddedIDs, false)
+						}
 					}
-				}(root.Path, root.ID, struct{ id, path, name string }{root.ID, root.Path, root.Name})
+				}(root.Path, root)
 			}
 		}
 	}
-
-	srv := api.NewServer(st, eng, jm)
-	defer srv.Close()
-	srv.SetAuthEnabled(!*noAuth)
-	srv.SetLogFile(logFile)
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

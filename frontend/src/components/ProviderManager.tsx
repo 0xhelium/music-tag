@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Loader2, Plus, Puzzle, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { AlertTriangle, Check, Loader2, Plus, Puzzle, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import { api } from '../api';
 import type {
   DownloadProviderConfigField,
@@ -352,7 +352,9 @@ export function ProviderManager({
             </div>
           ) : (
             <div className="space-y-2">
-              {packages.map((pkg) => (
+              {packages.map((pkg) => {
+                const instCount = instances.filter((i) => i.plugin_id === pkg.manifest.id).length;
+                return (
                 <div key={pkg.manifest.id} className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-3 flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-zinc-100">{pkg.manifest.name} <span className="text-zinc-500 font-normal">v{pkg.manifest.version}</span></div>
@@ -368,14 +370,23 @@ export function ProviderManager({
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={!pkg.platform_supported}
-                      onClick={() => openCreateForm(pkg.manifest.id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-40 text-[11px] text-indigo-200 cursor-pointer"
-                    >
-                      <Plus className="w-3 h-3" /> 添加实例
-                    </button>
+                    {instCount > 0 ? (
+                      <span
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-[11px] text-emerald-300 font-medium"
+                        title="已添加实例（如需添加多个实例，请点击下方「Provider 实例」右侧的「+ 添加实例」）"
+                      >
+                        <Check className="w-3 h-3" /> {instCount > 1 ? `已添加 (${instCount})` : '已添加'}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!pkg.platform_supported}
+                        onClick={() => openCreateForm(pkg.manifest.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-40 text-[11px] text-indigo-200 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" /> 添加实例
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy !== null}
@@ -387,7 +398,8 @@ export function ProviderManager({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

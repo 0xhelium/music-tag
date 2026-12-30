@@ -2,6 +2,7 @@ import type {
   AIAnalysis,
   AppSettings,
   ArtistDetectResponse,
+  EmptyDirsPreviewResponse,
   MultiArtistPreviewResponse,
   ArtistProfile,
   AuthStatus,
@@ -76,6 +77,22 @@ export const api = {
     request<{ results: any[] }>('/api/roots/scan', {
       method: 'POST',
       body: JSON.stringify({ root_id: root_id || '' }),
+    }),
+  previewEmptyDirs: (rootId?: string, includeNonAudio = false) => {
+    const sp = new URLSearchParams();
+    if (rootId) sp.set('root_id', rootId);
+    if (includeNonAudio) sp.set('include_non_audio', '1');
+    const qs = sp.toString();
+    return request<EmptyDirsPreviewResponse>(`/api/roots/empty-dirs${qs ? `?${qs}` : ''}`);
+  },
+  cleanEmptyDirs: (paths: string[], includeNonAudio = false) =>
+    request<{
+      removed_count: number;
+      removed_paths: string[];
+      skipped: { path: string; reason: string }[];
+    }>('/api/roots/empty-dirs/clean', {
+      method: 'POST',
+      body: JSON.stringify({ paths, include_non_audio: includeNonAudio }),
     }),
   seedDemo: () => request<{ root: LibraryRoot; scan: any }>('/api/demo/seed', { method: 'POST' }),
 

@@ -145,6 +145,7 @@ go build -trimpath -ldflags="-s -w" -o .\bin\tagflow.exe .\cmd\tagflow
 - [系统架构、数据模型与 API 参考](./docs/wiki/API-and-Architecture.md)
 - [歌名批量下载与自动归档](./docs/wiki/Music-Downloads.md)
 - [gdstudio 独立 Provider 与接入协议](./providers/gdstudio/README.md)
+- [Provider 技术接入规范（通用协议与打包）](./docs/wiki/Provider-Integration.md)
 - [常见问题与日志排查](./docs/wiki/FAQ-and-Troubleshooting.md)
 
 ---

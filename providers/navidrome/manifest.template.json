@@ -1,0 +1,84 @@
+{
+  "manifest_version": 1,
+  "id": "navidrome",
+  "name": "Navidrome / OpenSubsonic 曲库",
+  "version": "1.0.0",
+  "protocol": "tagflow-provider-v1",
+  "description": "连接自建 Navidrome（或兼容 OpenSubsonic/Subsonic 的音乐服务器），按歌名搜索、下载原文件或转码音频，并同步拉取封面与歌词。",
+  "capabilities": ["search", "download", "lyrics", "artwork", "test"],
+  "sources": [
+    { "key": "navidrome", "name": "Navidrome 曲库" }
+  ],
+  "qualities": [
+    { "id": "raw", "label": "原文件直下 (无损/原始格式)", "lossless": true },
+    { "id": "320", "label": "转码 MP3 320K", "bitrate_kbps": 320 },
+    { "id": "192", "label": "转码 MP3 192K", "bitrate_kbps": 192 },
+    { "id": "128", "label": "转码 MP3 128K", "bitrate_kbps": 128 }
+  ],
+  "default_quality": "raw",
+  "rate_rules": [
+    { "window_seconds": 10, "limit": 20 }
+  ],
+  "config_fields": [
+    {
+      "key": "server_url",
+      "label": "Navidrome 服务器地址",
+      "type": "url",
+      "required": true,
+      "env_allowed": true,
+      "placeholder": "https://music.example.com",
+      "help": "填写 Navidrome 根地址（不要加 /rest 后缀），支持 env:环境变量名。"
+    },
+    {
+      "key": "username",
+      "label": "用户名",
+      "type": "text",
+      "required": true,
+      "env_allowed": true,
+      "placeholder": "admin",
+      "help": "用于 Subsonic REST API 鉴权的 Navidrome 用户名。"
+    },
+    {
+      "key": "password",
+      "label": "密码",
+      "type": "password",
+      "required": true,
+      "secret": true,
+      "env_allowed": true,
+      "help": "使用 Subsonic MD5 随机盐令牌鉴权，不会明文出现在 URL 或日志中；支持 env:环境变量名。"
+    },
+    {
+      "key": "http_proxy",
+      "label": "HTTP 代理（可选）",
+      "type": "text",
+      "env_allowed": true,
+      "placeholder": "http://127.0.0.1:7890",
+      "help": "留空则使用环境变量代理或直连服务器。"
+    },
+    {
+      "key": "insecure_skip_verify",
+      "label": "跳过 HTTPS 证书校验（自签证书时开启）",
+      "type": "boolean",
+      "default": "false",
+      "help": "仅当 Navidrome 使用自签 HTTPS 证书时开启。"
+    }
+  ],
+  "executables": {
+    "windows/amd64": {
+      "path": "bin/navidrome-windows-amd64.exe",
+      "sha256": "__SHA256_WINDOWS_AMD64__"
+    },
+    "windows/arm64": {
+      "path": "bin/navidrome-windows-arm64.exe",
+      "sha256": "__SHA256_WINDOWS_ARM64__"
+    },
+    "linux/amd64": {
+      "path": "bin/navidrome-linux-amd64",
+      "sha256": "__SHA256_LINUX_AMD64__"
+    },
+    "linux/arm64": {
+      "path": "bin/navidrome-linux-arm64",
+      "sha256": "__SHA256_LINUX_ARM64__"
+    }
+  }
+}
