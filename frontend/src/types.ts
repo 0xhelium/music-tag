@@ -344,6 +344,19 @@ export interface EmptyDirsPreviewResponse {
   dirs: EmptyDirCandidate[];
 }
 
+export interface BlobCacheStats {
+  total_files: number;
+  total_bytes: number;
+  staged_files: number;
+  staged_bytes: number;
+  avatar_files: number;
+  avatar_bytes: number;
+  undo_files: number;
+  undo_bytes: number;
+  orphan_files: number;
+  orphan_bytes: number;
+}
+
 export interface AIAnalysis {
   verdict: 'filename_wrong' | 'tags_wrong' | 'both_dirty' | 'consistent';
   reason: string;

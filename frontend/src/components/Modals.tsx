@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Copy, ExternalLink, FolderPlus, FolderX, History, KeyRound, LogOut, Monitor, Moon, Music, RefreshCw, Sparkles, Sun, Terminal, Trash2, Undo2, Upload, X } from 'lucide-react';
 import { api, formatBytes } from '../api';
 import type { ThemeMode } from '../theme';
-import type { AppSettings, CommitBatch, LibraryRoot, SystemCapabilities, Track } from '../types';
+import type { AppSettings, BlobCacheStats, CommitBatch, LibraryRoot, SystemCapabilities, Track } from '../types';
 
 function useModalDialog(open: boolean, onClose: () => void) {
   const ref = useRef<HTMLDialogElement | null>(null);
@@ -635,6 +635,9 @@ export function SettingsModal({
   const ref = useModalDialog(open, onClose);
   const [cfg, setCfg] = useState<AppSettings | null>(null);
   const [caps, setCaps] = useState<SystemCapabilities | null>(null);
+  const [blobStats, setBlobStats] = useState<BlobCacheStats | null>(null);
+  const [includeUndoGC, setIncludeUndoGC] = useState(false);
+  const [gcBusy, setGcBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingAI, setTestingAI] = useState(false);
   const [aiTestStatus, setAiTestStatus] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -642,8 +645,10 @@ export function SettingsModal({
   useEffect(() => {
     if (open) {
       setAiTestStatus(null);
+      setIncludeUndoGC(false);
       api.getSettings().then(setCfg).catch(() => {});
       api.systemCapabilities().then(setCaps).catch(() => {});
+      api.getBlobStats().then(setBlobStats).catch(() => {});
     }
   }, [open]);
 
@@ -1207,6 +1212,87 @@ export function SettingsModal({
                 placeholder="密码"
                 className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
               />
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950/50 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">图片缓存清理（data/blobs）</span>
+              <span className="text-[10px] text-zinc-500">自动保护歌手头像与当前暂存封面</span>
+            </div>
+            {blobStats ? (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5">
+                  <div className="text-[10px] text-zinc-500">总占用</div>
+                  <div className="text-zinc-200 font-medium">
+                    {blobStats.total_files} 个 · {formatBytes(blobStats.total_bytes) || '0 B'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5">
+                  <div className="text-[10px] text-zinc-500">头像 / 暂存（保护）</div>
+                  <div className="text-emerald-300 font-medium">
+                    {blobStats.avatar_files + blobStats.staged_files} 个 ·{' '}
+                    {formatBytes(blobStats.avatar_bytes + blobStats.staged_bytes) || '0 B'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5">
+                  <div className="text-[10px] text-zinc-500">历史回滚快照</div>
+                  <div className="text-zinc-300 font-medium">
+                    {blobStats.undo_files} 个 · {formatBytes(blobStats.undo_bytes) || '0 B'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5">
+                  <div className="text-[10px] text-amber-300/80">可清理孤立缓存</div>
+                  <div className="text-amber-300 font-semibold">
+                    {blobStats.orphan_files} 个 · {formatBytes(blobStats.orphan_bytes) || '0 B'}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-[11px] text-zinc-500">正在统计缓存占用...</div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeUndoGC}
+                  onChange={(e) => setIncludeUndoGC(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>同时释放历史回滚原封面快照（不影响头像与当前暂存）</span>
+              </label>
+              <button
+                type="button"
+                disabled={
+                  gcBusy ||
+                  !blobStats ||
+                  blobStats.orphan_files + (includeUndoGC ? blobStats.undo_files : 0) === 0
+                }
+                onClick={async () => {
+                  setGcBusy(true);
+                  try {
+                    const res = await api.gcBlobs(includeUndoGC);
+                    setBlobStats(res.stats);
+                    setIncludeUndoGC(false);
+                    onNotify(
+                      `✓ 已清理 ${res.removed_files} 个无用图片缓存，释放空间 ${formatBytes(res.freed_bytes) || '0 B'}`,
+                      'success'
+                    );
+                  } catch (err: any) {
+                    onNotify(err.message || '清理图片缓存失败', 'error');
+                  } finally {
+                    setGcBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-35 text-[11px] font-medium text-amber-200 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {gcBusy
+                  ? '清理中...'
+                  : `清理无用缓存 (${
+                      blobStats ? blobStats.orphan_files + (includeUndoGC ? blobStats.undo_files : 0) : 0
+                    })`}
+              </button>
             </div>
           </div>
 

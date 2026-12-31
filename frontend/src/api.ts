@@ -2,6 +2,7 @@ import type {
   AIAnalysis,
   AppSettings,
   ArtistDetectResponse,
+  BlobCacheStats,
   EmptyDirsPreviewResponse,
   MultiArtistPreviewResponse,
   ArtistProfile,
@@ -256,6 +257,12 @@ export const api = {
     }>(`/api/logs?${sp.toString()}`);
   },
   systemCapabilities: () => request<SystemCapabilities>('/api/system/capabilities'),
+  getBlobStats: () => request<BlobCacheStats>('/api/system/blobs'),
+  gcBlobs: (include_undo_snapshots = false) =>
+    request<{ removed_files: number; freed_bytes: number; stats: BlobCacheStats }>('/api/system/blobs/gc', {
+      method: 'POST',
+      body: JSON.stringify({ include_undo_snapshots }),
+    }),
   testAI: (cfg: AppSettings) =>
     request<{ ok: boolean; reply: string }>('/api/ai/test', {
       method: 'POST',

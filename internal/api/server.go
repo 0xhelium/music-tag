@@ -232,6 +232,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PUT /api/settings", s.handleSaveSettings)
 	s.mux.HandleFunc("GET /api/system/capabilities", s.handleSystemCapabilities)
+	s.mux.HandleFunc("GET /api/system/blobs", s.handleGetBlobStats)
+	s.mux.HandleFunc("POST /api/system/blobs/gc", s.handleGCBlobs)
 	s.mux.HandleFunc("GET /api/logs", s.handleGetLogs)
 	s.mux.HandleFunc("POST /api/ai/test", s.handleTestAI)
 	s.mux.HandleFunc("POST /api/tracks/{id}/ai-analyze", s.handleTrackAIAnalyze)
