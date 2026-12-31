@@ -139,6 +139,7 @@ export function App() {
   const [committing, setCommitting] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewMinConf, setReviewMinConf] = useState(0);
+  const [inboxBusy, setInboxBusy] = useState(false);
   const [commitState, setCommitState] = useState<CommitState | null>(null);
   const [playToggleSignal, setPlayToggleSignal] = useState(0);
 
@@ -591,6 +592,22 @@ export function App() {
       notify(err.message || '移出待审失败', 'error');
     } finally {
       setReviewBusy(false);
+    }
+  };
+
+  const handleDismissInbox = async (allInbox: boolean) => {
+    const ids = allInbox ? undefined : selectedTracks.map((t) => t.id);
+    if (!allInbox && (!ids || ids.length === 0)) return;
+    setInboxBusy(true);
+    try {
+      const res = await api.dismissInbox(ids);
+      setSelectedIds(new Set());
+      await fetchTracks();
+      notify(`已将 ${res.updated_count} 首曲目标记为已处理并移出收件箱（未改动硬盘文件）`, 'success');
+    } catch (err: any) {
+      notify(err.message || '移出收件箱失败', 'error');
+    } finally {
+      setInboxBusy(false);
     }
   };
 
@@ -1177,6 +1194,43 @@ export function App() {
               onUpdated={fetchTracks}
               onNotify={notify}
             />
+          )}
+
+          {/* Contextual Inbox Mark-Processed Action Bar */}
+          {view === 'inbox' && stats.inbox > 0 && (
+            <div className="shrink-0 px-3 py-2 border-b border-indigo-500/30 bg-indigo-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-indigo-200 min-w-0">
+                <CheckCheck className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                <span className="font-medium shrink-0">收件箱 (新入库)</span>
+                <span className="text-[11px] text-indigo-300/85 tabular-nums truncate">
+                  {selectedCount > 0
+                    ? `已选 ${selectedCount} 首`
+                    : `共 ${stats.inbox} 首未处理 · 无需修改的歌可直接移出（不改盘）`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={inboxBusy}
+                    onClick={() => handleDismissInbox(false)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-indigo-500/40 bg-indigo-500/20 hover:bg-indigo-500/30 disabled:opacity-40 text-[11px] font-medium text-indigo-100 cursor-pointer"
+                  >
+                    {inboxBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                    移出收件箱 ({selectedCount})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={inboxBusy}
+                  onClick={() => handleDismissInbox(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-700 bg-zinc-900/70 hover:bg-zinc-800 disabled:opacity-40 text-[11px] text-zinc-200 cursor-pointer"
+                  title="将当前收件箱中全部未处理曲目标记为已处理，仅更新状态，不会修改硬盘文件"
+                >
+                  全部标为已处理 ({stats.inbox})
+                </button>
+              </div>
+            </div>
           )}
 
           {/* Contextual Batch Review & AI Auto-Select Action Bar */}

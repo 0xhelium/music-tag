@@ -395,7 +395,7 @@ export function BrowseSidebar({
                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 cursor-pointer"
                     title="扫描并安全清理曲库中的空子目录"
                   >
-                    <FolderX className="w-2.5 h-2.5" /> 清空目录
+                    <FolderX className="w-2.5 h-2.5" /> 清理空目录
                   </button>
                 )}
                 {activeDirPrefix && (

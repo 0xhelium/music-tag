@@ -158,6 +158,7 @@ func (s *Server) handleReviewBatchDismiss(w http.ResponseWriter, r *http.Request
 		_, _ = s.store.SyncTrackStatusInLatestJob(id, "idle", "已忽略待审")
 		dismissed++
 	}
+	_, _ = s.store.MarkTracksInbox(targetIDs, false)
 
 	if latest, err := s.store.GetLatestBatchJob(); err == nil && latest != nil {
 		s.jobs.Publish(model.SSEEvent{Type: "job_update", JobID: latest.ID, Payload: latest})

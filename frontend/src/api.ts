@@ -156,6 +156,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  dismissInbox: (track_ids?: string[]) =>
+    request<{ updated_count: number }>('/api/tracks/inbox-dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ track_ids: track_ids || [] }),
+    }),
   deleteTracks: (payload: {
     track_ids: string[];
     delete_file: boolean;

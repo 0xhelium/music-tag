@@ -133,3 +133,60 @@ func TestAutoScrapeAndScheduledScanSwitches(t *testing.T) {
 		t.Fatalf("expected MaybeAutoScrapeAdded(fromDownload=true) to return false when disabled")
 	}
 }
+
+func TestInboxSemanticsAndDismissEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(tmp)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	musicDir := filepath.Join(tmp, "music")
+	_ = os.MkdirAll(musicDir, 0o755)
+	root, _ := st.AddRoot(musicDir, "music")
+
+	t1 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "1.mp3"), FileName: "1.mp3", DirName: "music", Format: "MP3", Title: "歌1", Artist: "歌手A", Status: "idle", IsInbox: true}
+	t2 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "2.mp3"), FileName: "2.mp3", DirName: "music", Format: "MP3", Title: "歌2", Artist: "歌手A", Status: "staged", IsInbox: true}
+	t3 := &model.Track{RootID: root.ID, FilePath: filepath.Join(musicDir, "3.mp3"), FileName: "3.mp3", DirName: "music", Format: "MP3", Title: "歌3", Artist: "歌手A", Status: "idle", IsInbox: true}
+	for _, tr := range []*model.Track{t1, t2, t3} {
+		_ = st.UpsertTrack(tr)
+	}
+
+	// Only idle inbox tracks (t1, t3) count as Inbox; staged track t2 is NOT double-counted
+	stats, _ := st.GetStats()
+	if stats.Inbox != 2 || stats.Staged != 1 {
+		t.Fatalf("expected inbox=2 (excluding staged) staged=1, got %+v", stats)
+	}
+
+	eng := scraper.NewEngine("")
+	jm := jobs.NewManager(st, eng, 1, 15)
+	srv := NewServer(st, eng, jm)
+	defer srv.Close()
+	srv.SetAuthEnabled(false)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Dismiss single track t1
+	raw1, _ := json.Marshal(map[string]any{"track_ids": []string{t1.ID}})
+	resp, err := http.Post(ts.URL+"/api/tracks/inbox-dismiss", "application/json", bytes.NewReader(raw1))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("dismiss single inbox failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+	stats, _ = st.GetStats()
+	if stats.Inbox != 1 {
+		t.Fatalf("expected inbox=1 after dismissing t1, got %d", stats.Inbox)
+	}
+
+	// Dismiss all remaining idle inbox tracks
+	resp, err = http.Post(ts.URL+"/api/tracks/inbox-dismiss", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("dismiss all inbox failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+	stats, _ = st.GetStats()
+	if stats.Inbox != 0 {
+		t.Fatalf("expected inbox=0 after dismissing all, got %d", stats.Inbox)
+	}
+}

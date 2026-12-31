@@ -178,6 +178,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/tracks/batch-unstage", s.handleBatchUnstage)
 	s.mux.HandleFunc("POST /api/tracks/{id}/fetch-url", s.handleFetchURL)
 	s.mux.HandleFunc("POST /api/tracks/batch-stage", s.handleBatchStage)
+	s.mux.HandleFunc("POST /api/tracks/inbox-dismiss", s.handleDismissInbox)
 	s.mux.HandleFunc("POST /api/tracks/delete", s.handleDeleteTracks)
 	s.mux.HandleFunc("GET /api/duplicates", s.handleDetectDuplicates)
 	s.mux.HandleFunc("POST /api/organize/preview", s.handleOrganizePreview)
@@ -1164,6 +1165,24 @@ func (s *Server) handleBatchStage(w http.ResponseWriter, r *http.Request) {
 		s.jobs.Publish(model.SSEEvent{Type: "job_update", JobID: latest.ID, Payload: latest})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"staged_count": count})
+}
+
+// handleDismissInbox marks selected tracks (or all idle inbox tracks when track_ids is empty)
+// as processed (is_inbox=0) without modifying audio files on disk.
+func (s *Server) handleDismissInbox(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TrackIDs []string `json:"track_ids"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	n, err := s.store.MarkTracksInbox(body.TrackIDs, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.jobs.Publish(model.SSEEvent{Type: "scan_update", Payload: map[string]any{"done": true, "inbox_dismissed": n}})
+	logger.Module("inbox").Info("已将曲目移出收件箱", "count", n, "all", len(body.TrackIDs) == 0)
+	writeJSON(w, http.StatusOK, map[string]any{"updated_count": n})
 }
 
 func (s *Server) handleFetchURL(w http.ResponseWriter, r *http.Request) {

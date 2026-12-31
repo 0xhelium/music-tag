@@ -366,7 +366,7 @@ func (s *Store) ListTracks(f TrackFilter) ([]model.Track, int, error) {
 
 	switch f.View {
 	case "inbox":
-		where = append(where, "is_inbox = 1")
+		where = append(where, "is_inbox = 1 AND status = 'idle'")
 	case "staged":
 		where = append(where, "status = 'staged'")
 	case "review":
@@ -513,7 +513,7 @@ func (s *Store) GetStats() (model.LibraryStats, error) {
 	err := s.db.QueryRow(`
 SELECT
 	COUNT(*),
-	COALESCE(SUM(CASE WHEN is_inbox = 1 THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN is_inbox = 1 AND status = 'idle' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
@@ -790,6 +790,37 @@ func (s *Store) ListAllTrackMatchSummaries() ([]model.Track, error) {
 		}
 	}
 	return out, rows.Err()
+}
+
+// MarkTracksInbox marks specific tracks (or all idle inbox tracks when trackIDs is empty and isInbox is false)
+// as processed/unprocessed without touching files on disk.
+func (s *Store) MarkTracksInbox(trackIDs []string, isInbox bool) (int, error) {
+	now := time.Now().UTC()
+	val := boolToInt(isInbox)
+	if len(trackIDs) == 0 {
+		if isInbox {
+			return 0, nil
+		}
+		res, err := s.db.Exec(`UPDATE tracks SET is_inbox = 0, updated_at = ? WHERE is_inbox = 1 AND status = 'idle'`, now)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		return int(n), nil
+	}
+	ph := make([]string, len(trackIDs))
+	args := make([]any, 0, len(trackIDs)+2)
+	args = append(args, val, now)
+	for i, id := range trackIDs {
+		ph[i] = "?"
+		args = append(args, id)
+	}
+	res, err := s.db.Exec(`UPDATE tracks SET is_inbox = ?, updated_at = ? WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 func boolToInt(b bool) int {
